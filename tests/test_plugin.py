@@ -1116,10 +1116,23 @@ def test_two_starts_at_once_launch_one_worker(tmp_path):              # RF 4
 
 
 def test_launch_returns_before_the_worker_ends(tmp_path):
-    t = time.monotonic()
-    _shim(tmp_path, "gotchas", pv="0.16.0", data=_data(tmp_path), stub_sleep=3)
-    assert time.monotonic() - t < 1.5 and _stub_runs(tmp_path) == []
-    _wait_for(lambda: _stub_runs(tmp_path) == ["0.16.0"], timeout=6)
+    """The stub worker waits for a file the test makes only once the shim has returned,
+    so a shim that waits on its worker times out. A bound on the shim's time measured the
+    host instead: Git Bash took 5 to 7 s to run it with every core busy (2026-11-30)."""
+    cmd, proj, env, stdin = _shim_args(tmp_path, "gotchas", "0.16.0", _data(tmp_path), "{}\n", 0)
+    go = tmp_path / "go"
+    stub = Path(cmd[1]).parent / "upgrade.sh"
+    # A bound of its own, so a worker the test never releases still ends.
+    stub.write_text(f"i=0; while [ ! -e '{go}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n"
+                    + stub.read_text())
+    p = subprocess.Popen(cmd, cwd=proj, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        p.communicate(stdin, timeout=30)
+        assert _stub_runs(tmp_path) == []
+    finally:
+        go.write_text("")
+    _wait_for(lambda: _stub_runs(tmp_path) == ["0.16.0"], timeout=30)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="no process groups; the Windows VM run covers it")
