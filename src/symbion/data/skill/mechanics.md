@@ -53,7 +53,7 @@ The time of an `--external` stamp is not compared. A `--from-json` batch
 holding such a row writes nothing and names the line. After a commit, the
 same add is a new entry.
 
-Two copies of a store that is not shared, written to between pulls, conflict in
+Two copies of a store that is not shared, written to between git pulls, conflict in
 `notes.jsonl`, since each appends at its end. Keep both sides. If both copies
 edited one entry, two lines then share its id: `summary` names the later one as
 unreadable, reads skip it, and a write to that id is refused. Change the last 3
@@ -118,7 +118,8 @@ the summary below reads the local store`).
    whose newest version someone else wrote, up to 10, a due one with its
    phrase. An edit by someone else that changes no text (options, a star,
    a tag, a due date, an arc) does not count. A pre-registration waits on
-   no one until it comes due. No block below repeats them; elsewhere, such
+   no one until it comes due, and a parked entry waits on no one. No block
+   below repeats them; elsewhere, such
    as in what a write prints, a line starts `waits on you`.
 4. The due block: each open entry past due or due within 7 days, and each
    parked one from its due date on (`overdue 2d`, `due in 3d`). Within a
@@ -130,8 +131,9 @@ the summary below reads the local store`).
    printed, with `starred Nd ago` from a day on.
 7. `closed by <author>`: an entry you raised or closed that someone else then
    resolved, or wrote to the body of, since your newest write.
-8. Open entries someone else raised and you answered last, that no block
-   above printed, parked included: 3, then `+N more from others (--full)`.
+8. Open entries someone else raised and you answered last, and parked ones
+   whose newest version someone else wrote, that no block above printed: 3, then `+N more
+   from others (--full)`.
 9. The open entries outside arcs, newest first, dealt one kind at a time so
    no kind crowds out the rest: pre-registrations first, up to 10, then 8
    more.
@@ -140,9 +142,9 @@ the summary below reads the local store`).
     is a day anyone wrote an entry in the store (in a shared store, only your
     side's entries and entries with no side count); an edit to the entry
     restarts its count. Left out:
-    an entry with a due date, a pre-registration, a starred entry, one waiting
-    on you, an arc's box, and one an open question cites, until the question
-    closes.
+    an entry with a due date, a parked entry, a pre-registration, a starred
+    entry, one waiting on you, an arc's box, and one an open question cites,
+    until the question closes.
     The line names the ways out, and asks for a check of each and a plan once
     the user's first task is done, or at the wrap.
 11. What is not yet in the store's git, any unreadable line, and the command
@@ -210,7 +212,8 @@ prints, except on a version an agent wrote under another name (`NAME via AGENT`)
 ## Between session starts
 
 A reply that lands mid-session reaches you on your next write. `add`,
-`resolve` and `supersede` end by naming, on stderr and in the summary's form,
+`resolve`, `supersede` and an `arc seed` that wrote entries end by naming, on
+stderr and in the summary's form,
 each entry someone else wrote or amended since your previous write, or since
 the session-start summary if that came later. In an agent session, `commit`
 names them again: each one since the session-start summary or the session's
@@ -236,14 +239,16 @@ clock time 2 to 15 minutes ahead (`~19:3xZ` at 19:24Z) gets a note; in an agent
 session a pre-registration's add refuses instead, and the same command again
 writes it, for a planned time. A `resolve --body` on a question with options
 whose body gives no option on a line of its own says the question reads
-unanswered and names the undo: in an agent session, once until the next
+unanswered and names the undo, and one where two options have lines says that
+neither reads as the answer: in an agent session, once until the next
 session start. Each write
 ends with the count of entries not yet committed; an arc write with none
 pending says `arcs.jsonl not committed`. Where some are another session's, it
 says how old the newest of those is: an old one suggests that session has ended.
 
-In a shared store, `add`, `resolve` and `supersede` also say `origin has N new
-store commits: symbion pull` when origin holds commits this clone lacks. They fetch
+In a shared store, every write, `rename` and arc changes included, also says
+`origin has N new store commits: symbion pull` when origin holds commits this
+clone lacks. They fetch
 at most every 10 minutes, and a fetch that fails says nothing. They never merge:
 your view of the store changes when you run `symbion pull`.
 
@@ -282,7 +287,8 @@ store, or a tail two entries share, names no entry.
 `--author NAME` takes NAME's entries that no agent session wrote too. From
 another project's tree (`--dir` or `$SYMBION_DIR` from outside the store's project) it takes no
 file but `arcs.jsonl` and the docs those entries name that are new or first
-committed by this session, and names each file it left. An edit of another session's uncommitted entry brings that entry into
+committed by this session, and names each file it left. Such a doc's edit goes
+in whoever made it: symbion knows who brought a doc in, not who edited it last. An edit of another session's uncommitted entry brings that entry into
 your commit: a
 commit never holds an edit without the version it edits. Its
 commit message ends with a `Rows: claude 3` trailer naming them by author. When

@@ -85,7 +85,14 @@ fi
 kind=$(symbion_install_kind "$_loc")
 case $kind in
   editable | other)
-    # `symbion -V` reads the version the install recorded, which a pull leaves.
+    # `symbion -V` reads the version the install recorded, which a pull leaves. A
+    # checkout's release bump moves the plugin's version, then reinstalls: read between
+    # the two, it gave the old one, and the notice was false (2026-11-27). Look again once.
+    if [ "$kind" = editable ]; then
+      sleep 30
+      _n=$(symbion -V 2>/dev/null); _n=${_n%"$_cr"}; _n=${_n#symbion }; _n=${_n%% *}
+      if symbion_version_ge "$_n" "$pv"; then after=$_n; symbion_close current; exit 0; fi
+    fi
     if [ "$kind" = editable ]; then _how='Pull its checkout and run `pip install -e .` there again to upgrade it.'
     else _what='not from uv tool or pipx' _how='Upgrade it with the tool that installed it.'; fi
     symbion_result "symbion: the symbion plugin needs symbion $pv or later, and this one is $before, an install the plugin does not upgrade (${_what:-$kind} at $_loc). $_how Tell the user."

@@ -13,9 +13,11 @@ This page explains what you see. Press `?` for the keyboard shortcuts.
 Everything here is an **entry**: a dated piece of writing, signed by its
 author, about one thing. Each card is one entry. Its chips say what kind it
 is, whether it is open, what it is about, what else it points at, and its
-tags. Its author, age and id sit at the right. Where an agent wrote an entry
-under someone else's name, as when it relays your words, the author reads
-`NAME via claude`, NAME being yours.
+tags. Its author, age and id sit at the right. When someone else wrote its
+newest version, the card says so after the author, `last by claude`, and the
+age is that version's. Where an agent wrote an entry under someone else's
+name, as when it relays your words, the author reads `NAME via claude`, NAME
+being yours.
 
 Every chip is a link. Click one to list every entry that shares it; click
 another on that list to narrow it. Click an entry's id to open it alone,
@@ -36,8 +38,9 @@ kinds. Each kind has up to three properties:
 - **Open until resolved.** The entry is work to do. It counts under OPEN in
   the sidebar until someone resolves it, with the box on its card.
 - **Parked.** The entry is open, but kept out of the open lists so that it
-  waits quietly. The sidebar lists it under PARKED. Agents see it again
-  when its due date comes.
+  waits quietly. The sidebar lists it under PARKED. An agent's session
+  start lists one you wrote while it is among the three newest open entries
+  from others, and again from its due date on.
 - **Records a run.** The entry says what was checked and what that said,
   and carries the project's commit at the time. See Checks, below.
 

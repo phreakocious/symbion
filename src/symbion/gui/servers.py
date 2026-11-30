@@ -113,6 +113,16 @@ def _a_serve(pid: int) -> bool:
                                    for a in argv)
 
 
+def listens(port: int) -> bool:
+    """Something on this machine accepts a connection on `port`."""
+    import socket
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
 def signal_all(restart: bool, timeout: float = 30.0, port=None) -> list[tuple[str, dict]]:
     """Restart (SIGUSR1) or stop (SIGINT) every serve this user runs, or the
     one on `port`, and wait for each: (what happened, its record). A restart is

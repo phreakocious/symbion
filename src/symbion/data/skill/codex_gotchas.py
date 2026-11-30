@@ -122,7 +122,9 @@ def named(call, name, root):
     """Whether the call names `name` as gotchas.sh does: at a word's start,
     after `./` or a char no path holds, or after a dir ending in `/<root>/`
     (with no root, any dir). README.md must not match docs/README.md or
-    README.md.bak. Absolute paths keep the root."""
+    README.md.bak. Absolute paths keep the root.
+    # ponytail: as in gotchas.sh, `docs/NAME` typed in the store misses a doc
+    # row, whose root is `<store>/docs`."""
     for before in _before(call, name):
         word = re.split(r"[\s\"']", before)[-1]
         bare = word[:-2] if word.endswith("./") else word

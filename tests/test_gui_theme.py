@@ -523,6 +523,14 @@ def test_a_board_cards_mover_keeps_its_text_and_the_id_wraps():
     assert "margin-left: auto" in re.search(r"\.sb-note-by \{([^}]*)\}", DARK_CSS)[1]
 
 
+def test_the_404s_way_out_is_underlined_as_a_prose_link():
+    """It was `text-body`, the page's body colour, with no underline: it read as
+    a sentence (the unslop review, 2026-11-30)."""
+    from symbion.gui.theme import DARK_CSS
+    rule = re.search(r"a\.sb-way-out[^{]*\{([^}]*)\}", DARK_CSS)
+    assert rule and "text-decoration: underline" in rule[1] and "--q-primary" in rule[1]
+
+
 def test_a_board_strip_is_one_hue_at_greens_chroma():
     """Mixed in sRGB toward the border, a column strip's first steps were
     teal-grey (hue 208, chroma 0.017, against green's 143 and 0.109), and the

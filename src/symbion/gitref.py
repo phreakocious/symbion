@@ -486,6 +486,10 @@ def _dirty_paths(cfg) -> list[str]:
     stamp kept `"caf\\303\\251.txt"`, quotes and all (2026-10-09 review).
     `--no-optional-locks`: else status rewrites the project's index under
     index.lock, and the user's own `git add` beside it refuses."""
+    # ponytail: status shows no edit to an assume-unchanged or skip-worktree path, so a
+    # write where only such a path differs reads clean and `current`. Catching it costs every
+    # write a `git ls-files -v` and a hash of each flagged path; no repo seen used the flags
+    # (2026-11-26). Add both here when one does.
     fields = iter(_git(cfg, "--no-optional-locks", "status", "--porcelain", "-z")
                   .stdout.split("\0"))
     out = []

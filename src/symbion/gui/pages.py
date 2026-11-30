@@ -344,7 +344,7 @@ def _error_pages(ctx, author: str) -> None:
               cards=False)
         with ui.column().classes("sb-main gap-2"):
             ui.label(what).classes("sb-subtitle text-bad").mark("error-detail")
-            ui.link("back to the notebook", "/").classes("text-body")
+            ui.link("back to the notebook", "/").classes("sb-way-out")
 
     # A read-only serve is a public demo: the text can hold a path on its
     # machine, and its visitors have no use for it. The log keeps it.
@@ -625,9 +625,17 @@ def build_page(ctx, *, author: str) -> None:
                 ui.label(f"{len(hits)} entries end in -{old}; open the one you mean") \
                     .classes("text-notable").mark("ambiguous-id")
             # The demo is public: a page of every row held the loop for all.
-            shown = rows if params.get("all") and not S.read_only() else rows[:_page_rows()]
+            # `before=ID` starts a page after that row: "show all" was the only
+            # way past the first page (the unslop review, 2026-11-30).
+            # ponytail: an id no longer in `rows` starts at the newest
+            before = params.get("before")
+            start = next((i + 1 for i, n in enumerate(rows) if n.id == before), 0)
+            shown = rows if params.get("all") and not S.read_only() \
+                else rows[start:start + _page_rows()]
             # The cut is named at the top, not only in the link at the end.
-            cut = f"; newest {len(shown)} shown" if len(shown) < len(rows) else ""
+            cut = "" if len(shown) == len(rows) else \
+                f"; {start + 1}–{start + len(shown)} shown" if start else \
+                f"; newest {len(shown)} shown"
             if q:
                 # Name what was read, so a 0 is not taken for "never filed".
                 ui.label(f"{len(rows)} of {summ._count(len(rest), 'entry')} match{cut} — "
@@ -663,9 +671,15 @@ def build_page(ctx, *, author: str) -> None:
                                 show_target=True, base=base, compact="id" not in kwargs,
                                 hit=q.split(), git_head=git_head, since=since[n.id],
                                 seen=rd)
-            if len(shown) < len(rows) and not S.read_only():
-                ui.link(f"+{len(rows) - len(shown)} older not shown — show all",
-                        filters.href(**base, all="1")).classes("text-body").mark("show-all")
+            if (older := len(rows) - start - len(shown)) > 0:
+                with ui.row().classes("items-center gap-4"):
+                    ui.link(f"next {summ._count(min(older, _page_rows()), 'entry')}",
+                            filters.href(**base, before=shown[-1].id)) \
+                        .classes("text-body").mark("next-page")
+                    if not S.read_only():
+                        ui.link(f"+{older} older not shown — show all",
+                                filters.href(**base, all="1")).classes("text-body") \
+                            .mark("show-all")
             if "id" in kwargs and len(rows) == 1:
                 history(ctx, rd, rows[0], author, git_head)
 

@@ -1185,7 +1185,10 @@ def docs_brought(ctx: Ctx, paths) -> list[str]:
     it took the doc when new: it left a session's edit to its own doc (2026-11-24).
     Any other edit to a tracked doc is its writer's, maybe half written.
     # ponytail: a commit's session marks last a week (store._forget_committed),
-    # so a doc brought in before that reads as another writer's."""
+    # so a doc brought in before that reads as another writer's.
+    # ponytail: who brought a doc in is known, not who edited it last, so another
+    # session's edit to a doc this session brought in goes in too; telling them
+    # apart needs a per-edit writer, which symbion does not record."""
     key, s = store.session_key(), ctx.store_dir
     if not key or not paths:
         return []

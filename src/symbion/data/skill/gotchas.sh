@@ -191,6 +191,9 @@ case "$call" in *'\\'*) call=$(printf '%s' "$call" | sed 's#\\\\#/#g') ;; esac
 # ponytail: the root by its name, so a symlink that keeps the name matches;
 # from a cwd below the root, `cat x.py` reads as the root's x.py; a relative
 # gitdir (worktree.useRelativePaths) never matches: resolve it if that bites.
+# A doc's root is `<store>/docs`, so `docs/NAME` typed in the store never
+# matches; a second line for it, rooted at the store, would match the
+# project's own `docs/NAME` typed from the project root.
 names() {
   rest=$1 lead=
   while :; do

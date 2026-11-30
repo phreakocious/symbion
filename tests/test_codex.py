@@ -183,6 +183,20 @@ def test_codex_gotchas_before_read_and_patch(tmp_path, monkeypatch):
     assert "trap for README.md" in call("Bash", {"command": "cat README.md"},
                                        transcript_path="subagent.jsonl")
     assert call("Bash", {"command": "cat README.md"}, transcript_path="subagent.jsonl") == ""
+    # The session's own gotcha write rebuilds the list mid-session, and a reader's
+    # marks were keyed on the list's mtime: each shown gotcha printed again (audit,
+    # 2026-11-28). A session start's rebuild, after a compaction, still resets them.
+    listing = cli._session_cache() / "codex-session"
+    before = listing.read_text(encoding="utf-8")
+    monkeypatch.setenv("CODEX_THREAD_ID", "codex-session")
+    other = next(n for n in store.heads(store.load(notes)) if n.target.name == "src/other.py")
+    assert cli.main(["--dir", str(notes), "supersede", other.id, "--append", "--body", "more"]) == 0
+    assert listing.read_text(encoding="utf-8") != before, "the write rebuilt the list"
+    assert call("Bash", {"command": "cat README.md"}, transcript_path="subagent.jsonl") == ""
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(payload.encode())))
+    assert cli.main(["--dir", str(notes), "summary", "--hook"]) == 0
+    assert "trap for README.md" in call("Bash", {"command": "cat README.md"},
+                                       transcript_path="subagent.jsonl")
     patch = "*** Begin Patch\n*** Update File: README.md\n@@\n-a\n+src/other.py\n*** End Patch"
     said = call("apply_patch", {"command": patch})
     assert "trap for README.md" in said and "trap for src/other.py" not in said

@@ -101,7 +101,8 @@ Then run `/reload-plugins` or start a new session. The package follows: the
 first tool call or session start after an update runs `uv tool upgrade symbion`
 or `pipx upgrade symbion`, whichever installed it, and restarts any `symbion
 serve`; on Windows the agent's line says to restart it by hand. An editable
-install, or one not made by uv or pipx, is left alone, with a note to the agent.
+install, or one not made by uv or pipx, is left alone. When it is older than the
+plugin, the agent gets a note, in a project that adopted symbion.
 
 Everywhere else, run `uv tool upgrade symbion` or `pipx upgrade symbion`, then
 `symbion serve --restart`.
@@ -262,8 +263,9 @@ Hermes's default local terminal writes to the store beside the project with
 no further setup.
 
 The only file `init` writes into the project is a `.symbion` pointer, when the
-store is not the default sibling. It marks the pointer `(git: ignored)` or
-`(git: not ignored)`; a not-ignored one goes in with your next `git add -A`.
+store is not the default sibling. It marks the pointer `(git: ignored)`,
+`(git: not ignored)` or `(git: tracked)`; your next `git add -A` takes a
+not-ignored or tracked one.
 The hook runs in every project and says nothing where there is no store.
 
 **2. Check the read side.** Start a session, or run the hook by hand:
@@ -307,12 +309,12 @@ print as plain text, from either hook.
 | `symbion --dir ../other-notes: open outside arcs: …` | working, on a store this repo's tree does not name (`--dir`, `SYMBION_DIR`, or a cwd inside a store); the header names it, so two summaries in one session can be told apart |
 | either, then `  N entries not yet in the store's git (symbion commit)` | working; `/symbion:wrap` at session end commits them |
 | either, then `… (symbion commit --all once their session has ended, the newest written 2h ago)` | the entries are another session's, and `symbion commit` takes only yours: `--all` takes them once that session has ended. The age is the only clue to whether it has: an idle session that is still open writes nothing either |
-| either, then `… (symbion commit --author ada now, as no agent session wrote them)` | the entries are ada's, written outside any agent session (a script, `serve`, a terminal), so nothing they wait on can end: `--author ada` takes them now |
+| either, then `… (symbion commit --author ada now, as no agent session wrote them)` | the entries are ada's, written outside any agent session (a script, `serve`, a terminal), so nothing they wait on can end: `--author ada` takes them now. With several such authors it reads `--all now`, as `--author` names one |
 | `symbion: cannot read store at … because 'symbion' is not on PATH` | see [Install](#install) |
 | `symbion: this project has a symbion store, but the symbion CLI is not installed or does not run: run /symbion:setup.` | the plugin's hook, with no `symbion` that runs: `/symbion:setup` installs it. In Antigravity the line ends `see Install at https://github.com/phreakocious/symbion`, and in Pi `run /symbion-setup.` In Hermes Agent with no `symbion` on the gateway's PATH, it names that PATH and the `hermes gateway` command that restarts the gateway with yours |
 | `symbion: no store at …; run \`symbion init\`` | no store yet, or `.symbion`/`SYMBION_DIR` names a missing path |
 | `error: …/.symbion is a link to …` or `error: cannot read …/.symbion` | `.symbion` is there but is not a file symbion can read; the message gives the fix |
-| nothing | no store, no `.symbion` and no `SYMBION_DIR`, or the plugin is not installed (Claude Code, Antigravity, Hermes Agent), or the hook is not registered or not trusted (Codex) |
+| nothing | no store, no `.symbion` and no `SYMBION_DIR`, or the plugin is not installed (Claude Code, Antigravity, Hermes Agent), or the Pi package is not, or the hook is not registered or not trusted (Codex) |
 
 **3. Tell the agent.** One line in `CLAUDE.md` (Claude Code) or `AGENTS.md`
 (Codex, Antigravity), and for Hermes Agent in the first of `.hermes.md`,
@@ -417,8 +419,8 @@ a terminal. Such an entry is whole once written, so the lines that name it say t
 it now. From another project's
 tree, as with `--dir ../other-notes`, it takes no file but `arcs.jsonl` and the docs
 your entries name that are new or that your session first committed: the store's other changed
-files, another writer's edit to a doc among them, are its own project's work, and it
-names them.
+files are its own project's work, and it names them. A doc your session first committed
+goes in with every edit to it, whoever made the edit.
 A line the last commit holds that is gone from `notes.jsonl`, with no copy an edit
 kept under a new id (a hand edit, a repair), is no session's: `commit` and its dry
 run name it, and only `commit --all` takes the removal.
@@ -478,9 +480,9 @@ fetches with no terminal, so an unknown ssh host key, or a passphrase with no
 agent, fails there rather than asking.
 
 From then on session start pulls, and `commit` pulls, then pushes. Run `pull` or
-`push` yourself when a line asks: `add`, `resolve` and `supersede` say `origin has N
-new store commits: symbion pull`, and a `commit` that could not reach origin says
-to pull, then push. A pull that cannot finish (a conflict in `symbion.toml` or in
+`push` yourself when a line asks: a write (`add`, `resolve`, `supersede`, `rename`,
+an `arc` change) says `origin has N new store commits: symbion pull`, and a
+`commit` that could not reach origin says to pull, then push. A pull that cannot finish (a conflict in `symbion.toml` or in
 a file under `docs/`) prints the git commands that end it.
 
 A pull that changes `symbion.toml` stops every write, and every command the file

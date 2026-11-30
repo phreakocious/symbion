@@ -597,7 +597,8 @@ def _init(store_dir, cfg, store_from_env: bool = False, write: bool = False,
     held = new and d.is_dir() and any(d.iterdir())      # a dir with files becomes the store
     in_git = (d / ".git").exists()
     ignore = d / ".gitignore"
-    missing = store.missing_ignores(d) if ignore.exists() else []
+    # A dir that becomes the store keeps its files, so a new .gitignore is named too.
+    missing = store.missing_ignores(d) if held or ignore.exists() else []
     if write:
         store.ensure_store(store_dir)       # an existing store gets any piece it lacks
     if held and in_git:
@@ -966,7 +967,12 @@ def _list_gotchas(ctx, sid: str, deadline: float, start: bool = True) -> None:
             lines.append(f"{n.id}\t{t.name}\t{json.dumps(text, ensure_ascii=False)[1:-1]}\t{leaf}\n")
     # Beside the list, not a field of it: the Codex hook keeps four fields.
     store._replace_atomically(d / f"{sid}.head", json.dumps(head, ensure_ascii=False)[1:-1])
+    was = (d / sid).stat() if not start and (d / sid).exists() else None
     store._replace_atomically(d / sid, "".join(lines))
+    if was is not None:
+        # The Codex hook keys a reader's marks on the list's mtime, so a session
+        # start's rebuild resets them: a mid-session rebuild keeps it, and them.
+        os.utime(d / sid, ns=(was.st_atime_ns, was.st_mtime_ns))
     store._replace_atomically(d / f"{sid}.from", str(Path(ctx.store_dir).resolve()))
 
 
@@ -1090,14 +1096,20 @@ def _name_unpicked(store_dir, note) -> None:
     and said nothing: a resolve relaying the user's pick as a paraphrase
     showed no pick until a `show` (2026-11-21). Once per agent session, as a
     free-text answer may be meant. Only the resolving version counts the
-    asker's lines (summary.picked), so the fix is an undo, not an append."""
-    if not note.options or summ.picked(note, {n.id: n for n in store.load(store_dir)}) \
-            or not _first_in_session("note", "unpicked resolve"):
+    asker's lines (summary.picked), so the fix is an undo, not an append.
+    Two options each on a line of their own read unanswered too, where an
+    undo cannot help (audit, 2026-11-28)."""
+    found = summ.picks(note, {n.id: n for n in store.load(store_dir)}) if note.options else []
+    if not note.options or len(found) == 1 or not _first_in_session("note", "unpicked resolve"):
         return
-    print(f"note: {note.id[-10:]} reads unanswered: no line of the body is one option's words "
-          f"({summ.options_line(note.options)}). If the answer is one of them, `symbion undo "
-          f"{note.id[-10:]}` and resolve again with it on a line of its own; a free-text answer "
-          f"stays as written", file=sys.stderr)
+    if found:
+        print(f"note: {note.id[-10:]} reads unanswered: more than one option has a line of its "
+              f"own ({summ.options_line(found)}), so none reads as the answer", file=sys.stderr)
+        return
+    print(f"note: {note.id[-10:]} reads unanswered: no line this resolve or another writer added "
+          f"is one option's words ({summ.options_line(note.options)}). If the answer is one of "
+          f"them, `symbion undo {note.id[-10:]}` and resolve again with it on a line of its own; "
+          f"a free-text answer stays as written", file=sys.stderr)
 
 
 def _text_added(old: str, new: str) -> int:
@@ -1183,6 +1195,14 @@ def _serve_all(*, restart: bool, port=None) -> int:
         return 1
     from .gui import servers
     results = servers.signal_all(restart, port=port)
+    if not results and port is not None and servers.listens(port):
+        # record() keeps none for a scratch store under the user's cache: `--stop --port`
+        # said no serve ran while one listened (dogfood, 2026-11-24).
+        print(f"no symbion serve is recorded on port {port}, yet something listens there. A "
+              "serve on a store under the temp dir keeps no record unless XDG_CACHE_HOME is "
+              "under it too: stop it with Ctrl-C in its terminal. `lsof -nP "
+              f"-iTCP:{port} -sTCP:LISTEN` names what listens, and `kill -INT PID` stops a serve")
+        return 1
     if not results:
         print("no symbion serve is running" + (f" on port {port}" if port is not None else ""))
     for what, r in results:
@@ -1983,12 +2003,16 @@ def _target_choice(legal, store_dir, kinds=(), parser=None):
     its TYPE (`--target "login page"`) is shown the form: item's, or file's
     for a file on disk, or after `--type T` T's. `src/x.py` was shown
     `--target item:src/x.py`, with `--type file` and without (dogfood,
-    2026-11-11). `parser`, a verb that takes --type too, offers that pair."""
+    2026-11-11). `parser`, a verb that takes --type too, offers that pair,
+    and reads `--type T --target NAME` as `--target T:NAME`: agents in the
+    field typed it again after the form was shown (2026-11-28)."""
     check = _catalog_choice(legal, "type", store_dir)
 
     def parse(v):
         t, colon, _ = v.partition(":")
-        typed = _flag_in(getattr(parser, "_argv", []), "--type")
+        typed = given = _flag_in(getattr(parser, "_argv", []), "--type")
+        if not colon and t not in legal and parser and given in legal:
+            return f"{given}:{v}"                # _take_target lets the matching --type through
         if not colon and t not in legal and typed not in legal and "file" in legal \
                 and _on_disk(v):
             typed = "file"
@@ -2011,10 +2035,11 @@ def _target_choice(legal, store_dir, kinds=(), parser=None):
 
 
 def _take_target(args, verb) -> bool:
-    """--target TYPE:NAME into --type and --name; False when both forms came."""
+    """--target TYPE:NAME into --type and --name; False when both forms came,
+    but for a --type that names the target's own type."""
     if args.target is None:
         return True
-    if args.type or args.name:
+    if args.name or args.type and args.type != args.target.partition(":")[0]:
         print(f"{verb}: --target or --type/--name, not both", file=sys.stderr)
         return False
     args.type, _, name = args.target.partition(":")
@@ -2566,9 +2591,10 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                                        "configured catalog")
     asd.add_argument("id", nargs="?", default=None,
                      help="the arc to seed; omit with --dry-run to probe a catalog")
-    asd.add_argument("--scope", default=None, metavar="SCOPE",
+    # `--type`, as add, list and context say: the first guess from those verbs (2026-11-28)
+    asd.add_argument("--scope", "--type", dest="scope", default=None, metavar="SCOPE",
                      type=_catalog_choice(seed_scopes, "scope", store_dir),
-                     help="one of: " + ", ".join(sorted(seed_scopes)))
+                     help="the targets' type, one of: " + ", ".join(sorted(seed_scopes)))
     asd.add_argument("--name", dest="names", action="append", default=None,
                      help="explicit target(s); repeatable. Omit to sweep the scope's "
                           "catalog, which is a command configured under [catalogs] in "
@@ -2865,7 +2891,7 @@ def _name_unknown_ids(store_dir, texts, where="the body") -> None:
 # A clock time, HH:MMZ or HH:MxZ, with a date before or after it or none; not
 # the MM:SS of an HH:MM:SSZ, nor a span after it (`19:30Z 10-15 minutes`).
 _CLOCK = re.compile(r"(?:(\d{4})-)?(?:(\d\d)-(\d\d)[ T])?~?(?<![:\d])([01]?\d|2[0-3]):([0-5])([\dx])Z\b"
-                    r"(?: (\d\d)-(\d\d)\b(?! ?(?:min|minutes?|h|hours?|s|sec|seconds?)\b))?")
+                    r"(?: (\d\d)-(\d\d)\b(?! ?(?:mins?|minutes?|h|hrs?|hours?|s|secs?|seconds?)\b))?")
 
 
 def _name_future_times(texts, stamp) -> None:
@@ -3060,13 +3086,17 @@ def _name_kept_options(store_dir, old, note) -> None:
     draws them as the user's answer buttons: an asker's later appends moved
     its ask while the first version's options stayed on offer (dogfood,
     2026-11-19). Named on the asker's text edit, with the version that set
-    them: symbion cannot tell whether the text changed the ask."""
+    them: symbion cannot tell whether the text changed the ask. Quiet on the
+    asker's pick, a reply to someone else's words (the user, 2026-11-28)."""
     if not note.options or store.read_status(note) != "open" or old is None \
             or old.body == note.body:
         return
-    chain = list(summ._chain({n.id: n for n in store.load(store_dir)}, note))
+    by_id = {n.id: n for n in store.load(store_dir)}
+    chain = list(summ._chain(by_id, note))
     if summ.wrote_it(note.author, chain[-1].author):
         return                                     # an answer, not the asker
+    if (pick := summ.picked(note, by_id)) and pick != summ.picked(old, by_id):
+        return
     set_by = next(n for n, older in zip(chain, chain[1:] + [None])
                   if older is None or older.options != note.options)
     print(f"note: question {note.id[-10:]} still offers the user the options set "
@@ -3328,18 +3358,22 @@ def _newest(rows) -> str:
     return f", the newest written {summ.when_added(newest)}" if newest else ""
 
 
-def _sessionless_author(ctx, rows, left) -> str | None:
-    """The one author of `left`, pending rows a commit leaves, when no agent
-    session wrote any of them: a script's, or the user's in serve or at a
-    terminal. Such a row is whole once written, so `commit --author NAME`
-    may take it now. An answer the user gave in serve stayed out of git
-    through a wrap that read `--all once their session has ended` and had
-    no session to wait on (2026-11-19)."""
+def _sessionless_take(ctx, rows, left) -> str | None:
+    """The commit flag that takes `left`, pending rows a commit leaves, now,
+    when no agent session wrote any of them: a script's, or the user's in
+    serve or at a terminal. Such a row is whole once written. An answer the
+    user gave in serve stayed out of git through a wrap that read `--all once
+    their session has ended` and had no session to wait on (2026-11-19):
+    `--author NAME` for one author, `--all` for several, which read so too
+    (audit, 2026-11-28)."""
     names = {r.get("author") for r in left}
-    if len(names) != 1 or not (name := names.pop()):
+    if not names or not all(names):
         return None
-    keep = store.with_bases(rows, api.own_rows(ctx, name))
-    return name if all(map(keep, left)) else None
+    for name in names:
+        keep = store.with_bases(rows, api.own_rows(ctx, name))
+        if not all(keep(r) for r in left if r.get("author") == name):
+            return None
+    return f"--author {shlex.quote(names.pop())}" if len(names) == 1 else "--all"
 
 
 _ELSEWHERE = "as the store is another project's"   # why a commit left its files (api.elsewhere)
@@ -3573,8 +3607,8 @@ def _commit_hint(ctx, rows=None) -> str:
     rows = store.pending_rows(ctx.store_dir) if rows is None else rows
     keep = store.with_bases(rows, api.own_rows(ctx))
     if rows and not any(keep(r) for r in rows):
-        if name := _sessionless_author(ctx, rows, rows):
-            return f"{cmd} --author {shlex.quote(name)} now, as no agent session wrote them"
+        if flag := _sessionless_take(ctx, rows, rows):
+            return f"{cmd} {flag} now, as no agent session wrote them"
         return f"{cmd} --all once their session has ended{_newest(rows)}"
     return cmd
 
@@ -3591,8 +3625,11 @@ def _say_pending(ctx) -> None:
     mine, left = [r for r in rows if keep(r)], [r for r in rows if not keep(r)]
     cmd = " ".join(filter(None, ["symbion", _named_store(ctx), "commit"]))
     if mine:
-        more = (f"; it leaves {summ._count(len(store.entries(left)), 'entry')} of {_others()} "
-                f"({store.rows_by_author(left)}){_newest(left)}" if left else "")
+        n = summ._count(len(store.entries(left)), 'entry')
+        flag = _sessionless_take(ctx, rows, left) if left else None
+        more = ("" if not left else
+                f"; {cmd} {flag} also takes {n} no agent session wrote ({store.rows_by_author(left)})"
+                if flag else f"; it leaves {n} of {_others()} ({store.rows_by_author(left)}){_newest(left)}")
         print(f"note: {summ._count(len(store.entries(mine)), 'entry')} not committed "
               f"({store.rows_by_author(mine)}): {cmd}{more}", file=sys.stderr)
         return
@@ -3600,9 +3637,8 @@ def _say_pending(ctx) -> None:
     if rows:
         print(f"note: {summ._count(len(store.entries(rows)), 'entry')} not committed "
               f"({store.rows_by_author(rows)}){_newest(rows)}, none of them yours: "
-              + (f"{cmd} --author {shlex.quote(name)} takes them now, as no agent session "
-                 "wrote them" if (name := _sessionless_author(ctx, rows, rows))
-                 else f"{cmd} --all takes them")
+              + (f"{cmd} {flag} takes them now, as no agent session wrote them"
+                 if (flag := _sessionless_take(ctx, rows, rows)) else f"{cmd} --all takes them")
               + (f"; arcs.jsonl changed too: {cmd} takes it" if arcs else ""),
               file=sys.stderr)
     elif arcs:
@@ -4017,9 +4053,11 @@ def _dispatch(args, ctx) -> int:
         now = store.written_at(None, store._now_iso()).astimezone(timezone.utc) if pre else None
         ahead = list(dict.fromkeys(t for f in pre for t in _future_times(
             [f.get("body"), f.get("checked"), f.get("result")], now)))
-        if ahead and _first_in_session("future", json.dumps(ahead), unmarked=False):
-            print(f"add: nothing was written: {', '.join(ahead)} "
-                  f"{'is' if len(ahead) == 1 else 'are'} later than the clock, {now:%H:%M}Z, and a "
+        # Each time marked alone: a retry that fixed one of two was refused for
+        # the other, and told to run the same command again (audit, 2026-11-28).
+        if fresh := [t for t in ahead if _first_in_session("future", t, unmarked=False)]:
+            print(f"add: nothing was written: {', '.join(fresh)} "
+                  f"{'is' if len(fresh) == 1 else 'are'} later than the clock, {now:%H:%M}Z, and a "
                   f"pre-registration's text cannot change after the write. A time meant as now is "
                   f"wrong (`date -u`); a planned one: run the same command again", file=sys.stderr)
             return 1
@@ -4585,10 +4623,11 @@ def _dispatch(args, ctx) -> int:
         left = store.pending_rows(store_dir)
         cmd = " ".join(filter(None, ["symbion", _named_store(ctx), "commit"]))
         if left:
-            name = _sessionless_author(ctx, left, left)
-            take = (f"{cmd} --author {shlex.quote(name)} takes them now, as no agent session "
-                    "wrote them" if name else f"{cmd} --all takes them")
-            print(f"left pending, {_others()}': entries {store.rows_by_author(left)}"
+            flag = _sessionless_take(ctx, left, left)
+            take = (f"{cmd} {flag} takes them now, as no agent session wrote them" if flag
+                    else f"{cmd} --all takes them")
+            print(f"left pending, {'other writers' if flag else _others()}': entries "
+                  f"{store.rows_by_author(left)}"
                   f"{_newest(left)}: {take}")
         if lost := store.lost_rows(store_dir):
             ids = ", ".join((r.get("id") or "?")[-10:] for r in lost[:3])
@@ -4632,6 +4671,15 @@ def _dispatch(args, ctx) -> int:
             print("no remote: this store exists on one disk", file=sys.stderr)
             return 1
         rc = api.push(ctx).returncode
+        # A store not shared whose origin was ahead had no symbion way to push: `pull`
+        # refuses it (dogfood, 2026-11-24). Name the git that takes origin's commits.
+        if rc != 0 and not store.shared(store_dir) and gitref.fetch(store_dir, 10) is None \
+                and (k := gitref.behind(store_dir)):
+            g = f"git -C {shlex.quote(str(store_dir))}"
+            print(f"push: origin holds {summ._count(k, 'commit')} this clone lacks, and `symbion "
+                  f"pull` merges only a shared store's. `{g} log --stat HEAD..@{{u}}` lists "
+                  f"{'it' if k == 1 else 'them'}; when none touches {store.NOTES_FILE}, `{g} merge "
+                  "--no-edit @{u}` takes them, then push again", file=sys.stderr)
         if rc == 0 and n:
             # Flushed: in an agent's shell, one pipe for both streams, it came after the stderr below.
             print(f"pushed {summ._count(n, 'commit')} to origin", flush=True)
@@ -5066,6 +5114,8 @@ def _dispatch_arc(args, ctx) -> int:
             print(n.id)
             args.wrote.add(n.id)
         print(f"seeded {len(made)} new {args.kind}(s)", file=sys.stderr)
+        if isinstance(sys.stderr, _IdsLast):  # seed's every run: the last id read `1 line of notes`
+            sys.stderr.routine += 1
         _name_archived_arcs(store_dir, made)
         return 0
 
@@ -5439,7 +5489,7 @@ def _main(argv) -> int:
             lines = held.lines if held else 0
             _say_pending(ctx)
             if held:                             # every write ends on it: no note
-                held.routine = held.lines - lines
+                held.routine += held.lines - lines
         if rc == 0 and row_write:
             _say_news(ctx, args.wrote)
             _relist_gotchas(ctx, args.wrote)

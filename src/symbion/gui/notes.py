@@ -1112,7 +1112,7 @@ class Card(Element, component="card.js"):
         c = self._props["card"]
         parts = [*c["main"], *c["foot"], *(v for f in c["foot"] if (v := f.get("view"))),
                  *(o for p in c["main"] for o in p.get("options", ())),
-                 *(p for p in (c["by"], c["age"]) if p), c["sid"]]
+                 *(p for p in (c["by"], c.get("last"), c["age"]) if p), c["sid"]]
         return [*self._sources, *(p.get(k) for p in parts for k in ("t", "tip", "html")),
                 *(x for p in c["main"] for x in p.get("items", ()))]
 
@@ -1184,12 +1184,22 @@ def render_note(ctx, n, refresh, *, author: str, show_target: bool = False,
         main.append({"k": "options", "m": "options",
                      "t": f"answered: {pick}" if pick else f"options: {summ.options_line(n.options)}"})
     foot, hover, views = _card_foot(ctx, n, status, narrow, show_target, git_head, since)
-    card = {"main": main, "foot": foot, "by": {"t": summ.byline(n), "h": narrow(author=n.author)},
+    # Who raised it, and who wrote last when that is someone else, as the CLI
+    # names both (summary.who): by the newest version alone, the person's own
+    # entry an agent amended read as the agent's (the unslop review, 2026-11-30).
+    root = summ._root((seen or reading(ctx)).by_id, n) if n.supersedes else n
+    later = (n.author, n.via) != (root.author, root.via)
+    card = {"main": main, "foot": foot,
+            "by": {"t": summ.byline(root), "h": narrow(author=root.author)},
+            "last": {"t": f"last by {summ.byline(n)}", "h": narrow(author=n.author)}
+            if later else None,
             "age": {"t": ago(n.created_at), "tip": S.shown(n.created_at)},
             # The age takes no focus: a keyboard reads its stamp in the id's tip
             # (the GUI review, 2026-11-07), a screen reader in the age's own words.
             "sid": {"t": short_id(n.id), "h": href(id=n.id),
-                    "tip": f"{n.id}\nwritten {S.shown(n.created_at)}\nopen this entry on its own page"},
+                    "tip": f"{n.id}\nwritten {S.shown(root.created_at)}"
+                           + (f"\nchanged {S.shown(n.created_at)}" if root is not n else "")
+                           + "\nopen this entry on its own page"},
             # On the right, after the text: on the left it pushed an open row's
             # text in past a closed row's (the user, 2026-10-01).
             "resolve": bool(resolvable), "star": has_pri if actions else None}
@@ -1461,22 +1471,24 @@ def history(ctx, rd, head, author: str, git_head=None) -> None:
                         seen=rd)
 
 
-def peek_entry(ctx, note_id: str, author: str, refresh) -> None:
+def peek_entry(ctx, note_id: str, author: str, refresh):
     """The entry as its own page shows it, for the peek beside a page: the
     current version of the chain `note_id` is in, where each amendment
-    joined it, and its earlier versions. `refresh` runs after a write in it."""
+    joined it, and its earlier versions. `refresh` runs after a write in it.
+    Returns that version, or None for an id no row has."""
     rd = reading(ctx)
     every = rd.loaded
     try:
         n = S.chain_tip(every, note_id)
     except (KeyError, ValueError):            # no such row, or a looped chain
         ui.label(f"no entry {note_id} in this store").classes("text-body").mark("peek-none")
-        return
+        return None
     git_head = gitref.head_sha(ctx.cfg)
     render_note(ctx, n, refresh, author=author, show_target=True, git_head=git_head,
                 since=gitref.commits_since(ctx.cfg, [n], git_head).get(n.id),
                 seen=rd)
     history(ctx, rd, n, author, git_head)
+    return n
 
 
 _SAID = "sb-said"

@@ -168,6 +168,13 @@ characters go.
   card shows what `show` prints. Where the buttons draw, they are the options, and no
   row doubles them. (2026-11-24: an answer typed past the options has none left to
   read against; see the note above.)
+
+> 2026-11-28: the asker's own question draws the answer row once someone else
+> wrote its newest word (2026-10-22), and a pick there read `options:`, as only
+> another author's lines and the resolving version counted. The asker's reply to
+> someone else's newer words counts too when it adds one line, as the answer
+> button writes; an explanation that ends on an option's line does not (the
+> user, 2026-11-28).
 - The peek's version diff names a change to the options between two versions, as it
   names a measurement's; untaught, a corrected option list would read as no change.
 - The row renders the same way on the Summary, the lists and in the peek, because

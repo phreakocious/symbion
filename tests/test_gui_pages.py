@@ -1109,6 +1109,11 @@ def _q(ctx, body, author="sam", kind="question", options=None, **extra):
                    author=author).id
 
 
+def _tail(nid: str) -> str:
+    """An id as a card cites it (notes.short_id)."""
+    return "-".join(nid.split("-")[-2:])
+
+
 def _head(tmp_path, nid):
     return next(n for n in store.heads(store.load(tmp_path)) if n.id == nid)
 
@@ -1337,6 +1342,28 @@ async def test_a_peek_shows_the_whole_entry_beside_the_page(user: User, ctx_with
         await user.should_see(marker="history")
 
 
+async def test_the_peek_is_named_and_says_which_entry_it_shows(user: User, ctx_with_notes):
+    """A screen reader heard nothing as the peek opened or j/k moved it: the
+    drawer had no name, and focus stays on the page (the user's call,
+    2026-10-16). The drawer is named, and a status line says the entry's
+    kind, id and first words (the unslop review, 2026-11-30)."""
+    first = _q(ctx_with_notes, "the first entry to hear", kind="task")
+    second = _q(ctx_with_notes, "the second entry to hear", kind="bug")
+    await user.open("/")
+    (drawer,) = user.find(marker="peek-drawer").elements
+    assert drawer.props["aria-label"] == "peek"
+    (said,) = user.find(marker="peek-said").elements
+    assert said.props["role"] == "status"
+    _peek(user, first)
+    await _until(lambda: said.text == f"peek: task {_tail(first)}, the first entry to hear")
+    _peek(user, second)
+    await _until(lambda: said.text.startswith(f"peek: bug {_tail(second)}"))
+    drawer.set_value(False)                 # closed, so peeking it again is said again
+    await _until(lambda: said.text == "")
+    _peek(user, second)
+    await _until(lambda: said.text.startswith(f"peek: bug {_tail(second)}"))
+
+
 async def test_a_peek_of_an_earlier_version_shows_its_entry(user: User, ctx_with_notes):
     nid = _q(ctx_with_notes, "first words", kind="task")
     earlier = api.supersede(ctx_with_notes, nid, author="ada", body="second words").supersedes
@@ -1524,7 +1551,7 @@ async def test_a_reload_with_the_peek_open_builds_the_page_with_it_drawn(user: U
     another URL carries the cookie too, and opens none."""
     from nicegui.outbox import Outbox
     from symbion.gui import chrome
-    assert "beforeunload" in chrome._PEEK_JS and f"'{chrome.PEEK_COOKIE}='" in chrome._PEEK_JS
+    assert "beforeunload" in chrome._PEEK_JS and chrome._PEEK_JS.count("sb-peek=") == 3
     sent, emit = [], Outbox._emit
 
     async def record(self, message):
@@ -1534,7 +1561,7 @@ async def test_a_reload_with_the_peek_open_builds_the_page_with_it_drawn(user: U
 
     monkeypatch.setattr(Outbox, "_emit", record)
     bug = next(n.id for n in store.heads(store.load(ctx_with_notes.store_dir)) if n.kind == "bug")
-    user.http_client.cookies.set(chrome.PEEK_COOKIE, quote(f"/notes?kind=bug {bug} 1351", safe=""))
+    user.http_client.cookies.set(chrome.peek_cookie(ctx_with_notes.store_dir), quote(f"/notes?kind=bug {bug} 1351", safe=""))
     closed = (await user.http_client.get("/notes")).text          # the link away
     built = (await user.http_client.get("/notes?kind=bug")).text  # the reload
     assert built.count("beta body") > closed.count("beta body") > 0     # the card, and the peek
@@ -1568,6 +1595,24 @@ async def _reconnect(client) -> None:
     await asyncio.sleep(0.2)
 
 
+async def test_another_stores_peek_cookie_opens_no_peek(user: User, ctx_with_notes, tmp_path):
+    """Two serves on one host share its cookies, ports apart, and a peek left
+    open on one serve opened on the other's same URL (2026-11-24). The cookie
+    is named for the store: the page's script writes this store's name, and a
+    name for another store, a clone of the same name included, builds none."""
+    from symbion.gui import chrome
+    here = chrome.peek_cookie(ctx_with_notes.store_dir)
+    clone = tmp_path / "elsewhere" / ctx_with_notes.store_dir.name
+    assert here.startswith("sb-peek-") and chrome.peek_cookie(clone) != here
+    bug = next(n.id for n in store.heads(store.load(ctx_with_notes.store_dir)) if n.kind == "bug")
+    user.http_client.cookies.set(chrome.peek_cookie(clone), quote(f"/notes {bug}", safe=""))
+    html = (await user.http_client.get("/notes")).text
+    assert html.count(f"{here}=") == 3 and "sb-peek=" not in html, html.count(f"{here}=")
+    built = html.count("beta body")
+    user.http_client.cookies.set(here, quote(f"/notes {bug}", safe=""))
+    assert (await user.http_client.get("/notes")).text.count("beta body") > built   # the peek
+
+
 async def test_a_reconnect_leaves_a_kept_peek_where_the_person_moved_it(
         user: User, ctx_with_notes, monkeypatch):
     """NiceGUI runs each connect handler on every handshake, a reconnect too,
@@ -1586,7 +1631,7 @@ async def test_a_reconnect_leaves_a_kept_peek_where_the_person_moved_it(
     monkeypatch.setattr(Outbox, "_emit", record)
     heads = store.heads(store.load(ctx_with_notes.store_dir))
     bug, other = (next(n.id for n in heads if n.kind == k) for k in ("bug", "note"))
-    user.http_client.cookies.set(chrome.PEEK_COOKIE, quote(f"/notes {bug}", safe=""))
+    user.http_client.cookies.set(chrome.peek_cookie(ctx_with_notes.store_dir), quote(f"/notes {bug}", safe=""))
     await user.open("/notes")
     (page,) = user.find(marker="peek-page").elements
     await _until(lambda: page.props.get("href") == f"/notes?id={bug}")
@@ -1649,7 +1694,7 @@ async def test_a_write_in_the_peek_reloads_the_page_and_peeks_again(user: User, 
     _peek(user, nid)
     with user.scope(marker="peek"):
         await see(user, "answer-option")
-        user.http_client.cookies.set(chrome.PEEK_COOKIE, quote(f"/ {nid}", safe=""))
+        user.http_client.cookies.set(chrome.peek_cookie(ctx_with_notes.store_dir), quote(f"/ {nid}", safe=""))
         part(user, "answer-option", content="keep it").click()
     await _until(lambda: user.client is not first)
     assert _head(tmp_path, nid).body.rstrip().endswith("keep it")
@@ -2126,6 +2171,8 @@ async def test_an_unknown_path_gets_symbions_404_not_niceguis(user: User, ctx_wi
     assert r.status_code == 404
     assert "nothing is served at /no/such/page" in r.text
     assert "writing as ada" in r.text                # the header came with it
+    # its way out is a link that looks like one, not body text (the unslop review, 2026-11-30)
+    assert '"text":"back to the notebook","class":["nicegui-link","sb-way-out"]' in r.text
     assert "sad_face" not in r.text and "<svg" not in r.text.split("<body")[1]
 
 
@@ -2203,6 +2250,41 @@ async def test_a_long_list_says_what_it_did_not_show(user: User, repo, tmp_path,
     await user.open(more.props["href"])
     await user.should_see("entry 0")
     await user.should_not_see(marker="show-all")
+
+
+async def test_a_long_list_links_its_next_page(user: User, repo, tmp_path, monkeypatch):
+    """"show all" jumped from the newest page to every row, and on a large
+    store took seconds to draw (the unslop review, 2026-11-30). A `before=ID`
+    link draws the next page with the filters kept, and a read-only serve,
+    which has no show all, draws it too."""
+    monkeypatch.setitem(build_page.__globals__, "PAGE_ROWS", 2)
+    ctx = api.resolve(str(tmp_path))
+    for i in range(5):
+        api.add(ctx, {"kind": "note", "target": {"type": "project", "name": None},
+                      "body": f"entry {i}", "tags": ["t"]}, author="ada")
+    build_page(ctx, author="ada")
+    await user.open("/notes?tag=t")
+    (nxt,) = user.find(marker="next-page").elements
+    assert nxt.text == "next 2 entries"
+    assert "tag=t" in nxt.props["href"] and "before=" in nxt.props["href"]
+    await user.open(nxt.props["href"])
+    await user.should_see("entry 2")
+    await user.should_see("entry 1")
+    await user.should_not_see("entry 3")
+    assert _count(user) == "5 entries; 3–4 shown"
+    (more,) = user.find(marker="show-all").elements
+    assert more.text == "+1 older not shown — show all"
+    (nxt,) = user.find(marker="next-page").elements
+    assert nxt.text == "next 1 entry"
+    await user.open(nxt.props["href"])
+    await user.should_see("entry 0")
+    await user.should_not_see(marker="next-page")         # the last page
+    monkeypatch.setenv("SYMBION_READ_ONLY", "1")
+    await user.open("/notes?tag=t")
+    await user.should_not_see(marker="show-all")
+    (nxt,) = user.find(marker="next-page").elements
+    await user.open(nxt.props["href"])
+    await user.should_see("entry 2")
 
 
 
@@ -2540,6 +2622,37 @@ async def test_docs_lists_txt_and_pdf_and_the_viewer_opens_a_pdf(user: User, rep
         assert (await get("name=manual.pdf"))[0] == 404
     finally:
         gitref._asked.cache_clear()
+
+
+async def test_a_pdf_only_the_default_branch_holds_draws_no_read_button(user: User, repo,
+                                                                        tmp_path):
+    """A text file only the default branch holds reads through git's blob, and
+    a PDF reads from disk only (/pdf): no test kept a PDF off that path, and
+    with it a read button drew whose click said `cannot read manual.pdf`
+    (audit, 2026-11-28)."""
+    (repo / "manual.pdf").write_bytes(PDF)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "pdf on main")
+    _git(repo, "checkout", "-qb", "side")
+    _git(repo, "rm", "-q", "manual.pdf")
+    _git(repo, "commit", "-qm", "no pdf on side")
+    ctx = api.resolve(str(tmp_path))
+    api.add(ctx, {"kind": "note", "target": {"type": "item", "name": "manual.pdf"},
+                  "body": "on the pdf"}, author="ada")
+    build_page(ctx, author="ada")
+
+    def buttons():                       # user.find raises on none
+        with user:
+            return len(list(ElementFilter(marker="file-open")))
+    await user.open("/docs")
+    with user.scope(marker="docs-repo"):
+        assert [a.text for a in user.find(marker="doc-link").elements] == ["item: manual.pdf"]
+    assert buttons() == 0
+    await user.open("/object?type=item&name=manual.pdf")
+    await user.should_see("on the pdf")
+    assert buttons() == 0
+    for query in ("name=manual.pdf&type=item", "name=manual.pdf"):
+        assert (await user.http_client.get("/pdf?" + query)).status_code == 404, query
 
 
 async def test_the_filter_reaches_the_rows_of_docs_tags_and_arcs(user: User, repo, tmp_path):

@@ -503,9 +503,10 @@ body:has(.sb-phases) { --sb-main-w: max(920px, calc(var(--sb-cols, 2) * 306px + 
 .sb-list .sb-note.sb-drop-above { box-shadow: 0 -2px 0 var(--q-primary); }
 .sb-list .sb-note.sb-drop-below { box-shadow: 0 2px 0 var(--q-primary); }
 /* the demo's intro card (pages.summary): its source link is in prose, so
-   underlined, as a link in an entry is */
-.sb-demo-intro a { color: var(--q-primary); text-decoration: underline;
-                   text-underline-offset: 2px; }
+   underlined, as a link in an entry is; so is an error page's way out, which
+   in body colour read as a sentence (the unslop review, 2026-11-30) */
+.sb-demo-intro a, a.sb-way-out { color: var(--q-primary); text-decoration: underline;
+                                 text-underline-offset: 2px; }
 /* the Docs page: a markdown file a row, its entries, its read button. Rows
    26px apart: at 22, a name and its read button sat within 24px of the next
    row's, under WCAG 2.2's target size (2.5.8; the design critique, 2026-11-07) */

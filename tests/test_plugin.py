@@ -696,12 +696,13 @@ def _cli_v(tmp_path, version, loc, crlf=False, warn=False):
           '[ "$1" = serve ] && exit 0\nexit 1')
 
 
-def _work(tmp_path, cli, pv, tool=None, uname=None, crlf=False, warn=False) -> Path:
+def _work(tmp_path, cli, pv, tool=None, uname=None, crlf=False, warn=False, settle="") -> Path:
     up = tmp_path / "data" / "upgrade"
     up.mkdir(parents=True, exist_ok=True)
     (up / f"hold-{pv}").write_text("")
     if cli:
         _cli_v(tmp_path, cli[0], cli[1], crlf, warn)
+    _fake(tmp_path, "sleep", settle or "exit 0")      # the editable look-again's pause, run as it ends
     if tool:    # ok moves the fake CLI to the plugin's version, noop changes nothing, fail is a
         # network error, partial moves it and then fails (uv on Windows when a serve holds
         # the command's file), break leaves a CLI whose -V gives nothing
@@ -769,6 +770,20 @@ def test_worker_never_touches_an_editable_install(tmp_path):
     assert _result(up).endswith(f"(editable at {tmp_path / 'src/symbion'}). Pull its checkout and run "
                                 "`pip install -e .` there again to upgrade it. Tell the user.")
     assert (up / "ok-0.16.0").exists() and _calls(tmp_path, "uv") == _calls(tmp_path, "pipx") == []
+
+
+def test_worker_looks_at_an_editable_install_again_before_its_notice(tmp_path):
+    """A checkout's release bump moved the plugin's version, then ran `pip
+    install -e .`; the worker read between the two, gave the old version, and
+    sent a false notice (2026-11-27). It reads `symbion -V` again after a pause."""
+    up = _work(tmp_path, cli=("0.15.2", tmp_path / "src/symbion"), pv="0.16.0",
+               settle=f"printf %s 0.16.0 > '{tmp_path / 'cli_version'}'")
+    assert not (up / "result").exists() and (up / "ok-0.16.0").exists()
+    assert _calls(tmp_path, "sleep") == [["30"]]
+    assert {k: _log(up)[-1][k] for k in ("before", "after", "outcome")} == \
+        {"before": "0.15.2", "after": "0.16.0", "outcome": "current"}
+    up = _work(tmp_path / "other", cli=("0.15.2", _venv(tmp_path / "other", None)), pv="0.16.0")
+    assert _calls(tmp_path / "other", "sleep") == []     # only an editable install is looked at twice
 
 
 def test_worker_names_an_install_it_does_not_know(tmp_path):

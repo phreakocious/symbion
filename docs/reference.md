@@ -94,7 +94,8 @@ where two separate adds would store both.
   [mechanics.md](../src/symbion/data/skill/mechanics.md).
 - **Parked means parked.** An `idea` never prints in `arc todo` or `context`,
   and prints in `summary` only from its `--due` date on, when it is starred,
-  or when someone other than the reader wrote it (`from <author>`). Close one with
+  or when someone other than the reader wrote it (`from <author>`; the three
+  newest, then `+N more from others`). Close one with
   `resolve <id> --add-tag adopted --body "why"` or `--add-tag retired`.
   `list --kind idea` is the shelf.
 - **Kinds are the project's.** Add or rename labels under `[kinds]` in
@@ -123,8 +124,9 @@ where two separate adds would store both.
 - **Untouched entries.** An open entry no one has edited through 5 active days,
   days on which anyone wrote an entry in the store, prints in the summary, up to
   3, oldest first. Idle days do not count, and an edit restarts the count. An
-  entry with a due date, a pre-registration, a starred entry, one waiting on
-  the reader and an arc's box are left out.
+  entry with a due date, a parked entry, a pre-registration, a starred entry,
+  one waiting on the reader, one an open question cites and an arc's box are
+  left out.
 - **Time is UTC.** Entries are stamped in UTC, and symbion prints times and reads
   a bare date in UTC. Set `TZ` to print and read them in that zone instead.
   `SYMBION_NOW=<ISO time with an offset>` stops symbion's clock at that time, for
@@ -191,6 +193,10 @@ where two separate adds would store both.
   `closed_by_via`, `added_by_via`, `changed_by_via`, `people[].author_via`
   and `wrap.changed[].by_via`. `add --from-json` refuses a `writer` key.
 - **Settings:** besides the tables above, `symbion.toml` takes
+  `project_root` (the project's main checkout, default the first worktree git
+  lists) and `work_root` (where HEAD, branches, dirty state and configured
+  commands resolve, default the current worktree, or `project_root` when only
+  that is set), each a path from the store's directory,
   `default_branch`, `local_only = true` (no remote on purpose: `commit` stops
   saying "no remote"), `shared = true` (experimental: two people's agents on one store; see
   [Shared stores](#shared-stores)), `command_timeout` (the seconds a configured
@@ -301,10 +307,10 @@ refused, and a shared store with no `origin` says `no remote`.
   GUI's commit and push buttons. A fetch that fails changes nothing: session
   start says so in one line, and a commit also says its push waits. Session
   start's pull waits at most 2 seconds for a store another symbion command
-  holds, then says `pull: skipped` and reads the store as it is. `add`, `resolve` and
-  `supersede` say `origin has N new store commits: symbion pull` when origin
-  holds some. They fetch at most every 10 minutes, and a fetch that fails there
-  says nothing. Every fetch runs with no terminal, so an unknown ssh host key or
+  holds, then says `pull: skipped` and reads the store as it is. A write (`add`,
+  `resolve`, `supersede`, `rename`, an `arc` change) says `origin has N new store
+  commits: symbion pull` when origin holds some. It fetches at most every 10
+  minutes, and a fetch that fails there says nothing. Every fetch runs with no terminal, so an unknown ssh host key or
   a passphrase with no agent fails rather than asking.
 - **A pull cut off** (the process killed) leaves a copy of the pending entries it
   set aside in the clone's git dir, `symbion-pull`. The next `pull` puts them back

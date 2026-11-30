@@ -2205,3 +2205,37 @@ async def test_a_card_names_the_agent_that_wrote_under_another_name(user: User, 
     await user.open("/old")
     await user.should_see("the lead")
     assert part(user, "changes").text.startswith("ada via claude edited this")
+
+
+async def test_a_card_names_who_raised_it_and_who_wrote_last(user: User, repo, tmp_path,
+                                                            monkeypatch):
+    """A card named its newest version's writer alone, and its id's tip that
+    version's stamp as `written`: the person's own entry, amended by an agent,
+    read as the agent's (the unslop review, 2026-11-30). It names both, in the
+    CLI's words (summary.who), and the tip both stamps, as `show` does."""
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    ctx = api.resolve(str(tmp_path))
+    n = store.add(tmp_path, kind="task", target={"type": "item", "name": "x"}, author="ada",
+                  body="the ask")
+    monkeypatch.setattr(store, "_now_iso", lambda: "2099-01-01T00:00:01+00:00")
+    head = store.supersede(tmp_path, n.id, author="claude", append_body="an answer")
+    own = store.add(tmp_path, kind="task", target={"type": "item", "name": "x"}, author="ada",
+                    body="untouched")
+    mine = store.supersede(tmp_path, own.id, author="ada", append_body="my own edit")
+
+    @ui.page("/t")
+    def page():
+        render_note(ctx, head, lambda: None, author="ada")
+        render_note(ctx, mine, lambda: None, author="ada")
+
+    await user.open("/t")
+    await user.should_see("my own edit")
+    by_id = {c._props["data-id"]: c._props["card"] for c in user.find(marker="note-row").elements}
+    amended, self_edited = by_id[head.id], by_id[mine.id]
+    assert amended["by"]["t"] == "ada" and "author=ada" in amended["by"]["h"]
+    assert amended["last"]["t"] == "last by claude" and "author=claude" in amended["last"]["h"]
+    tip = amended["sid"]["tip"]
+    assert f"written {store.shown(n.created_at)}" in tip, tip
+    assert f"changed {store.shown(head.created_at)}" in tip, tip
+    assert self_edited["by"]["t"] == "ada" and self_edited["last"] is None
+    assert f"written {store.shown(own.created_at)}" in self_edited["sid"]["tip"]

@@ -8,6 +8,7 @@ import itertools
 import json
 import re
 import time
+import zlib
 from contextlib import contextmanager
 from importlib import metadata
 from pathlib import Path
@@ -815,7 +816,7 @@ def shell(ctx, author: str, crumbs, *, q: str = "", keep: dict | None = None,
     ui.add_head_html(_APP_JS)
     ui.add_head_html(_BADGE_JS)
     ui.add_head_html(_TIPS_JS)
-    ui.add_head_html(_PEEK_JS)
+    ui.add_head_html(_PEEK_JS.replace("sb-peek=", peek_cookie(ctx.store_dir) + "="))
     ui.add_head_html(_BOARD_JS)
     ui.add_head_html(_PALETTE_JS)
     # Scripts off, as a blocker leaves a page: nothing is drawn, and NiceGUI's
@@ -894,11 +895,16 @@ def shell(ctx, author: str, crumbs, *, q: str = "", keep: dict | None = None,
     # also a click that closes the peek, and once the drawer is hidden that
     # last event returns before it clears the pan: the backdrop then stayed
     # over the page, clear, and nothing took a click (the user, 2026-11-09).
-    kept = _peek_kept()
+    kept = _peek_kept(ctx.store_dir)
+    # Focus stays on the page as the peek opens and j/k move it (the user,
+    # 2026-10-16), so a screen reader heard nothing: this line, outside the
+    # drawer, says what it shows (the unslop review, 2026-11-30).
+    said = ui.label().classes("sb-sr").props("role=status").mark("peek-said")
     with ui.right_drawer(value=bool(kept), fixed=True, bordered=False) \
-            .props(f"width={PEEK_WIDTH} breakpoint={PEEK_WIDE - 1} "
-                   "no-swipe-open no-swipe-close no-swipe-backdrop").classes("sb-peek") as peek:
-        show_drift = _peek_panel(ctx, author, peek, kept)
+            .props(f'width={PEEK_WIDTH} breakpoint={PEEK_WIDE - 1} aria-label="peek" '
+                   "no-swipe-open no-swipe-close no-swipe-backdrop").classes("sb-peek") \
+            .mark("peek-drawer") as peek:
+        show_drift = _peek_panel(ctx, author, peek, kept, said)
     # The pick is lit while the peek is open: it stayed lit after the panel
     # was gone (the user, 2026-10-16). The card keeps `sb-picked`, j/k's
     # place; every way to close the peek sets the drawer's value.
@@ -911,6 +917,7 @@ def shell(ctx, author: str, crumbs, *, q: str = "", keep: dict | None = None,
         else:
             layout.classes(remove="sb-peeking")
             ui.run_javascript("sbPeekUnhash()")     # the URL drops #peek=, and Back is the page's
+            said.set_text("")                       # so the same entry, peeked again, is said again
     peek.on_value_change(peeking)
     # The sidebar runs the full height; the top bar sits beside it. After
     # all three: creating a header or drawer rewrites the layout's view.
@@ -944,10 +951,15 @@ def _drift_list(ctx, author: str, drawn: dict, arcs: bool) -> None:
                         actions=False, git_head=git_head, seen=rd)
 
 
-PEEK_COOKIE = "sb-peek"
+def peek_cookie(store_dir) -> str:
+    """The peek cookie's name, one a store, which `_PEEK_JS` writes in place of
+    its `sb-peek`. A browser sends a host's cookies to every port, and a peek
+    left open on one serve opened on another serve's same URL within the
+    cookie's 5 s (2026-11-24)."""
+    return f"sb-peek-{zlib.crc32(str(Path(store_dir).resolve()).encode()):08x}"
 
 
-def _peek_kept() -> str | None:
+def _peek_kept(store_dir) -> str | None:
     """The entry the peek showed as this page was reloaded: `_PEEK_JS` names
     the page's URL and the entry in a cookie as a page unloads, and a link to
     another URL carries it too. Opened once the socket connected, the peek
@@ -957,13 +969,13 @@ def _peek_kept() -> str | None:
         request = ui.context.client.request
     except RuntimeError:            # a client built with no request
         return None
-    at, _, nid = unquote(request.cookies.get(PEEK_COOKIE, "")).partition(" ")
+    at, _, nid = unquote(request.cookies.get(peek_cookie(store_dir), "")).partition(" ")
     nid = nid.partition(" ")[0]         # the page's scroll follows, for its script
     here = request.url.path + (f"?{request.url.query}" if request.url.query else "")
     return nid if nid and at == here else None
 
 
-def _peek_panel(ctx, author: str, drawer, kept: str | None = None):
+def _peek_panel(ctx, author: str, drawer, kept: str | None = None, said=None):
     """The entry `_PEEK_JS` names in an `sbPeek` event, as its own page shows
     it. A write in it reloads the page, as a card's write does, and the page
     comes with the peek on `kept`, that entry, again: redrawn alone, the peek
@@ -976,11 +988,16 @@ def _peek_panel(ctx, author: str, drawer, kept: str | None = None):
     @ui.refreshable
     @gitref.heads_once()            # a redraw is a page: each card's probe reads the tip once
     def body():
+        text = ""
         if shown[0] is _DRIFT:
             seen, arcs, _ = _page_seen(key)
             _drift_list(ctx, author, seen, _arcs_stamp(ctx.store_dir) != arcs["stamp"])
-        elif shown[0]:
-            peek_entry(ctx, shown[0], author, lambda: ui.navigate.reload())
+            text = "peek: what changed since this page was drawn"
+        elif shown[0] and (n := peek_entry(ctx, shown[0], author, lambda: ui.navigate.reload())):
+            text = f"peek: {n.kind} {short_id(n.id)}, " \
+                   f"{summ.clip(n.body or n.checked or n.result or '', 60)}"
+        if said is not None:
+            said.set_text(text)
 
     with ui.element("div").classes("sb-peek-inner").mark("peek"):
         with ui.row(wrap=False).classes("items-center w-full sb-peek-head"):

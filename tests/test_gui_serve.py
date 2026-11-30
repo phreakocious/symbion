@@ -769,8 +769,30 @@ def test_stop_with_a_port_signals_only_the_serve_on_it(monkeypatch, capsys):
     assert sent == [101]
     assert capsys.readouterr().out.splitlines() == ["stopped /s1: http://127.0.0.1:8001",
                                                     "stopped 1 of 1 serve"]
+    monkeypatch.setattr(servers, "listens", lambda port: False)
     assert cli.main(["serve", "--stop", "--port", "9999"]) == 0
     assert capsys.readouterr().out == "no symbion serve is running on port 9999\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="--stop refuses on Windows")
+def test_stop_with_a_port_names_a_listener_that_keeps_no_record(monkeypatch, capsys):
+    """A serve on a scratch store, started with the user's cache, keeps no
+    record, and `serve --stop --port N` said no serve ran on N while it
+    listened (dogfood, 2026-11-24). With a listener there, it says so, how
+    to stop it, and exits 1."""
+    import socket
+    from symbion import cli
+    from symbion.gui import servers
+    monkeypatch.setattr(servers, "live", lambda: [])
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        port = s.getsockname()[1]
+        assert cli.main(["serve", "--stop", "--port", str(port)]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith(f"no symbion serve is recorded on port {port}, yet something listens "
+                          "there."), out
+    assert f"`lsof -nP -iTCP:{port} -sTCP:LISTEN` names what listens" in out, out
 
 
 def test_read_only_is_set_before_the_page_is_built(tmp_path, monkeypatch):

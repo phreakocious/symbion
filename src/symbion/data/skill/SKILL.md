@@ -98,9 +98,10 @@ supersede and resolve it by that id, or a unique tail: cite the 10-character tai
 `supersede <id> --body TEXT` rewrites an entry; with `--append` or `--prepend`,
 TEXT goes below or above; `--replace OLD NEW` swaps one span. Tags, refs, the
 target and the due date change alike.
-`resolve <id>` closes a status entry, and its `--body` goes below. A committed
-entry is never deleted, and `list --all` shows its earlier versions. `undo <id>`
-takes back this session's last write until another write or a commit.
+`resolve <id>` closes a status entry, and its `--body` goes below;
+`supersede <id> --status open` reopens it. A committed entry is never deleted,
+and `list --all` shows its earlier versions. `undo <id>` takes back this
+session's last write until another write or a commit.
 
 `mechanics.md` (`symbion skill mechanics`) says which edits keep an earlier version and
 what each summary line and label means. Read it when symbion's output shows
@@ -178,7 +179,8 @@ An open `question` holds the work only if the user's instructions say so. One
 whose answers fit in three gives them as `--option`, the default first, and its
 body is the question in plain words; one with more, or none that fit, gives no
 options, and the user answers in text. When someone answers your question below
-it, act on the answer and resolve the question. `--ref` puts an object in reach
+it, act on the answer and resolve the question, a chosen option's words on a
+line of their own in `--body`. `--ref` puts an object in reach
 of `context --target`, where prose does not. `priority` marks what the next
 session must act on.
 

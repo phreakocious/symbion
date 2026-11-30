@@ -155,7 +155,8 @@ def test_add_takes_the_kind_positionally_and_the_target_as_context_spells_it(tmp
 
 @pytest.mark.parametrize("argv", [
     ("add", "note", "--kind", "task", "--type", "project"),
-    ("add", "--kind", "note", "--target", "item:a", "--type", "item"),
+    # a --type that agrees with the target's is one spelling (2026-11-28); one that differs is two
+    ("add", "--kind", "note", "--target", "item:a", "--type", "project"),
     ("add", "--kind", "note", "--target", "item:a", "--name", "a"),
 ])
 def test_add_refuses_two_spellings_of_one_field(tmp_path, capsys, argv):
@@ -1002,6 +1003,15 @@ def test_seed_dry_run_creates_nothing(tmp_path, capsys):
         "--dry-run", store_dir=tmp_path)
     assert "2" in capsys.readouterr().out
     assert store.load(tmp_path) == []
+
+
+def test_seed_takes_type_as_scope(tmp_path):
+    """`arc seed ID --type file` failed `unrecognized arguments`: add, list
+    and context call the target's type --type (2026-11-28)."""
+    run("arc", "create", "--name", "x", "--scope", "item", store_dir=tmp_path)
+    aid = store.load_arcs(tmp_path)[0].id
+    assert run("arc", "seed", aid, "--type", "item", "--name", "a", store_dir=tmp_path) == 0
+    assert [(n.target.type, n.target.name) for n in store.load(tmp_path)] == [("item", "a")]
 
 
 def test_seed_item_scope_needs_explicit_names(tmp_path):
@@ -4840,13 +4850,6 @@ def test_supersede_takes_append_file_and_prepend_file(tmp_path, capsys, monkeypa
      "--cites: use `show ID`, which lists the entries that cite ID, or `list --grep ID`"),
     (["add", "--type", "bug", "--body", "x"], "'bug' is a kind: `add bug --target TYPE:NAME`"),
     (["add", "bug", "--target", "login page"], "--target 'item:login page'"),
-    # a bare NAME after --type was shown item's form (dogfood, 2026-11-11)
-    (["add", "bug", "--type", "doc", "--target", "a.md"],
-     "needs TYPE:NAME: --target doc:a.md, or --type doc --name a.md"),
-    (["list", "--target", "a.md", "--type", "doc"],
-     "needs TYPE:NAME: --target doc:a.md, or --type doc --name a.md"),
-    (["add", "bug", "--type=doc", "--target", "a.md"],
-     "needs TYPE:NAME: --target doc:a.md, or --type doc --name a.md"),
     # a mode flag read as taking the text (fresh agents, 2026-10-14: four in a day)
     (["supersede", "x", "--append", "more", "text"],
      'unrecognized arguments: more text; text goes in --append --body "…"'),
@@ -4870,6 +4873,25 @@ def test_a_first_guess_that_fails_names_the_command_that_works(tmp_path, capsys,
     assert run(*argv, store_dir=tmp_path) == 2
     err = capsys.readouterr().err
     assert says in err, err
+
+
+def test_type_then_a_bare_target_is_that_types_target(tmp_path, capsys):
+    """`add bug --type file --target src/run.py` was refused with the form
+    it meant (`needs TYPE:NAME`), and agents in the field typed the pair
+    again (2026-11-28). With --type given, a bare --target is that type's
+    name; a --type that names another type is still both forms."""
+    store.ensure_store(tmp_path)
+    for argv in (["--type", "item", "--target", "a"], ["--type=item", "--target", "b"],
+                 ["--target", "c", "--type", "item"], ["--type", "item", "--target", "item:d"]):
+        assert run("add", "bug", *argv, "--body", f"b {argv[-1]}", store_dir=tmp_path) == 0, argv
+    assert [(r["target"]["type"], r["target"]["name"]) for r in store.pending_rows(tmp_path)] == [
+        ("item", "a"), ("item", "b"), ("item", "c"), ("item", "d")]
+    capsys.readouterr()
+    assert run("list", "--target", "a", "--type", "item", store_dir=tmp_path) == 0
+    assert capsys.readouterr().out.count("b a") == 1
+    assert run("add", "bug", "--type", "item", "--target", "project", "--body", "e",
+               store_dir=tmp_path) == 2
+    assert "--target or --type/--name, not both" in capsys.readouterr().err
 
 
 def test_a_bare_target_that_is_a_file_on_disk_is_shown_files_form(repo, tmp_path, capsys,
@@ -5279,7 +5301,9 @@ def test_a_time_ahead_of_the_writes_clock_says_so(tmp_path, capsys, monkeypatch)
         assert "is later than this write's clock" not in capsys.readouterr().err, body
     # Past midnight with no date, and a span read as a date (audit, 2026-11-21)
     monkeypatch.setenv("SYMBION_NOW", "2026-01-10T23:55:30+00:00")
-    for body, tok in (("Ran ~00:0xZ.", "~00:0xZ"), ("Starts 00:05Z 10-15 minutes.", "00:05Z")):
+    for body, tok in (("Ran ~00:0xZ.", "~00:0xZ"), ("Starts 00:05Z 10-15 minutes.", "00:05Z"),
+                      ("At 00:06Z 10-15 mins of work.", "00:06Z"),       # audit, 2026-11-28
+                      ("At 00:07Z 10-12 hrs.", "00:07Z"), ("At 00:08Z 10-20 secs.", "00:08Z")):
         assert run("add", "note", "--target", "project", "--body", body, store_dir=tmp_path) == 0
         assert f"note: {tok} is later than this write's clock, 23:55Z" in capsys.readouterr().err, body
 
@@ -5316,6 +5340,12 @@ def test_a_pre_registration_with_a_time_ahead_of_the_clock_is_refused_once(tmp_p
     assert len(store.load(tmp_path)) == n
     assert add("prediction", "Ran ~19:3xZ, again.")[0] == 0
     assert len(store.load(tmp_path)) == n + 1
+    # A retry that fixed one of two times was refused for the other, and told
+    # to run the same command again (audit, 2026-11-28).
+    rc, err = add("prediction", "a at 19:31Z, b at 19:38Z.")
+    assert rc == 1 and "nothing was written: 19:31Z, 19:38Z are later" in err, err
+    assert add("prediction", "a at 19:21Z, b at 19:38Z.")[0] == 0
+    assert len(store.load(tmp_path)) == n + 2
     rc, err = add("task", "Ran ~19:3xZ, a task.")
     assert rc == 0 and "later than this write's clock" in err, "a task: the note"
 
@@ -5724,7 +5754,8 @@ def test_session_start_names_open_rows_a_person_wrote(tmp_path, capsys, monkeypa
     other than its reader, once each, capped; not on a terminal, where the
     reader is the person. The label is the row's, not the block's: a person's
     row the heads block prints carries `from <author>` there, or the
-    attribution would depend on which side of the cap the row fell."""
+    attribution would depend on which side of the cap the row fell. A parked
+    row waits on no one (2026-11-29), so the cap holds a person's ideas."""
     monkeypatch.setenv("SYMBION_AUTHOR", "claude")
     run("add", "task", "--target", "item:mine", "--body", "an agent's", store_dir=tmp_path)
     run("add", "task", "--target", "item:t", "--body", "alice's task", "--author", "alice",
@@ -5737,9 +5768,9 @@ def test_session_start_names_open_rows_a_person_wrote(tmp_path, capsys, monkeypa
     out = capsys.readouterr().out
     from_alice = [ln for ln in out.splitlines() if ln.startswith("  from alice [idea, parked]")]
     assert [ln.split("  ")[-2] for ln in from_alice] == \
-        ["alice idea 3", "alice idea 2", "alice idea 1", "alice idea 0"], out
+        ["alice idea 3", "alice idea 2", "alice idea 1"], out
     assert from_alice[0].startswith("  from alice [idea, parked] item:i3"), from_alice[0]
-    assert "more from others" not in out, "each waits on the reader, so each prints"
+    assert "  +1 more from others (--full)" in out.splitlines(), out
     assert out.count("alice's task") == 1, "an entry the heads block prints is not repeated"
     assert "  from alice [task] item:t" in out, \
         "attribution cannot depend on which side of the cap an entry fell: " + out
@@ -6064,7 +6095,8 @@ def test_a_waiting_row_says_what_its_newest_word_changed(tmp_path, capsys, monke
     newest link, when someone else's, says what it changed, under the lines
     added before it. Since 2026-10-22 such a link alone waits on no one
     (test_an_edit_by_someone_else_with_no_text_waits_on_no_one), so here
-    someone else's text comes before it."""
+    someone else's text comes before it. Since 2026-11-29 a parked row waits
+    on no one, so the starred row is a task."""
     monkeypatch.setenv("SYMBION_AUTHOR", "claude")
 
     def w(*argv):
@@ -6072,7 +6104,7 @@ def test_a_waiting_row_says_what_its_newest_word_changed(tmp_path, capsys, monke
         nid = capsys.readouterr().out.strip()
         _commit(tmp_path, capsys)             # each edit its own row
         return nid
-    star = w("add", "idea", "--target", "item:star", "--body", "look at this", "--author", "alice")
+    star = w("add", "task", "--target", "item:star", "--body", "look at this", "--author", "alice")
     star = w("supersede", star, "--append", "--body", "looked: it holds")
     star = w("supersede", star, "--append", "--body", "and the next one?", "--author", "alice")
     w("supersede", star, "--add-tag", "priority", "--author", "alice")
@@ -6120,6 +6152,29 @@ def test_an_edit_by_someone_else_with_no_text_waits_on_no_one(tmp_path, capsys, 
     by_id = {n.id: n for n in loaded}
     assert [n.target.name for n in store.heads(loaded)
             if summ.asks("claude", by_id, n)] == ["text"]
+
+
+def test_a_parked_row_waits_on_no_one_and_still_prints(tmp_path, capsys, monkeypatch):
+    """Parked means parked (the vocabulary spec, 2026-09-08), but `waits`
+    held parked rows: the user's own ideas, and one an agent wrote in the
+    user's words, led every later session as rows to act on before other
+    work (2026-11-26). A parked row waits on no one, however it was parked;
+    the block of rows by others still prints it."""
+    monkeypatch.setenv("SYMBION_AUTHOR", "claude")
+
+    def add(kind, name, *a):
+        run("add", kind, "--target", f"item:{name}", "--body", name, "--author", "alice", *a,
+            store_dir=tmp_path)
+        return capsys.readouterr().out.strip()
+    add("idea", "born-parked")
+    run("supersede", add("task", "parked-later"), "--kind", "idea", "--append",
+        "--body", "parking as an idea for now", "--author", "alice", store_dir=tmp_path)
+    add("task", "asked")
+    capsys.readouterr()
+    run("summary", "--full", "--json", store_dir=tmp_path)
+    d = json.loads(capsys.readouterr().out)
+    assert [r["target"] for r in d["waiting"]] == ["item:asked"], d["waiting"]
+    assert sorted(r["target"] for r in d["people"]) == ["item:born-parked", "item:parked-later"]
 
 
 def test_an_answer_below_an_edited_lead_still_prints(tmp_path, capsys, monkeypatch):
@@ -7143,6 +7198,44 @@ def test_a_write_in_one_stream_counts_the_notes_above_its_id(tmp_path):
     r = write("cites 999998-abd", err=subprocess.PIPE)
     assert "999998-abd" in r.stderr and re.fullmatch(r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}\n",
                                                      r.stdout), (r.stdout, r.stderr)
+    # `arc seed` ends every run on its count line, which read as a note (audit, 2026-11-28)
+    arc = store.create_arc(tmp_path, "a", "", "item").id
+    r = subprocess.run([sys.executable, "-m", "symbion", "--dir", str(tmp_path), "arc", "seed",
+                        arc, "--scope", "item", "--name", "x", "--name", "y"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True)
+    *above, last = r.stdout.splitlines()
+    assert r.returncode == 0 and "seeded 2 new task(s)" in above, r.stdout
+    assert re.fullmatch(r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}", last), r.stdout
+
+
+def test_a_refused_push_of_a_store_not_shared_names_the_git_that_takes_origins_commits(
+        tmp_path, capfd):
+    """A store not marked shared, whose origin held one commit this clone
+    lacked (a .gitignore line), was refused as a non-fast-forward, and
+    `symbion pull` refuses a store that is not shared: no symbion way to push
+    (dogfood, 2026-11-24). The refusal names the git that lists and takes it."""
+    store_dir = _store_with_origin(tmp_path)
+    run("add", "--kind", "note", "--type", "project", "--body", "x", store_dir=store_dir)
+    run("commit", store_dir=store_dir)
+    assert run("push", store_dir=store_dir) == 0
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "origin.git"), str(other)], check=True)
+    (other / ".gitignore").write_text("x\n")
+    _git(other, "add", ".gitignore")
+    _git(other, "commit", "-q", "-m", "ignore x")
+    _git(other, "push", "-q")
+    run("add", "--kind", "note", "--type", "project", "--body", "y", store_dir=store_dir)
+    run("commit", store_dir=store_dir)
+    capfd.readouterr()
+    assert run("push", store_dir=store_dir) == 1
+    err = capfd.readouterr().err
+    g = f"git -C {shlex.quote(str(store_dir))}"
+    assert (f"push: origin holds 1 commit this clone lacks, and `symbion pull` merges only a "
+            f"shared store's. `{g} log --stat HEAD..@{{u}}` lists it; when none touches "
+            f"notes.jsonl, `{g} merge --no-edit @{{u}}` takes them, then push again\n") in err, err
+    _git(store_dir, "merge", "-q", "--no-edit", "@{u}")
+    assert run("push", store_dir=store_dir) == 0
 
 
 def test_push_on_a_store_with_no_remote_says_it_is_on_one_disk(tmp_path, capfd):
@@ -7468,6 +7561,49 @@ def test_commit_author_takes_the_entries_no_session_wrote(tmp_path, capsys, monk
     run("summary", store_dir=tmp_path)
     assert "commit --all once their session has ended" in capsys.readouterr().out
     assert run("commit", "--all", "--author", "ada", store_dir=tmp_path) == 2
+
+
+def test_rows_two_sessionless_authors_wrote_wait_on_no_session(tmp_path, capsys, monkeypatch):
+    """Rows by ada and bob, both written outside any agent session, read in a
+    session's summary `--all once their session has ended`, and at its commit
+    `left pending, other sessions'`: there was no session to wait on (audit,
+    2026-11-28)."""
+    run("add", "note", "--target", "project", "--body", "w", store_dir=tmp_path)
+    run("commit", "--all", store_dir=tmp_path)
+    for who in ("ada", "bob"):
+        run("add", "note", "--target", "project", "--body", f"{who}'s", "--author", who,
+            store_dir=tmp_path)
+    now = r"symbion --dir \S+ commit --all takes them now, as no agent session wrote them\n"
+    assert re.search(r"none of them yours: " + now, capsys.readouterr().err)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
+    run("summary", store_dir=tmp_path)
+    out = capsys.readouterr().out
+    assert "2 entries not yet in the store's git (symbion --dir " in out, out
+    assert "commit --all now, as no agent session wrote them)" in out, out
+    run("commit", store_dir=tmp_path)
+    out = capsys.readouterr().out
+    assert re.search(r"left pending, other writers': entries ada 1, bob 1, the newest written "
+                     r"just now: " + now, out), out
+    assert run("commit", "--all", store_dir=tmp_path) == 0
+    assert store.pending_rows(tmp_path) == []
+
+
+def test_a_write_names_the_flag_for_entries_no_session_wrote_beside_its_own(
+        tmp_path, capsys, monkeypatch):
+    """A session's write beside a sessionless `human` entry read `it leaves 1
+    entry of other sessions (human 1)`: no session wrote it, and the note gave
+    no command, where the post-commit line names `--author human`."""
+    run("add", "note", "--target", "project", "--body", "theirs", "--author", "human",
+        store_dir=tmp_path)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
+    capsys.readouterr()
+    run("add", "note", "--target", "project", "--body", "mine", store_dir=tmp_path)
+    err = capsys.readouterr().err
+    assert "of other sessions" not in err, err
+    assert re.search(r"commit; symbion --dir \S+ commit --author human also takes 1 entry no "
+                     r"agent session wrote \(human 1\)\n", err), err
+    run("commit", "--author", "human", store_dir=tmp_path)
+    assert store.pending_rows(tmp_path) == []
 
 
 def test_every_line_that_names_other_sessions_entries_says_how_old_the_newest_is(
@@ -9539,11 +9675,23 @@ def test_a_resolve_that_names_no_option_says_the_question_reads_unanswered(
     assert "reads unanswered" not in capsys.readouterr().err
     assert run("resolve", ids[1], "--body", "the user said to ship it", store_dir=tmp_path) == 0
     err = capsys.readouterr().err
-    assert (f"note: {ids[1][-10:]} reads unanswered: no line of the body is one option's words "
-            f"(ship | hold). If the answer is one of them, `symbion undo {ids[1][-10:]}`") in err, err
+    assert (f"note: {ids[1][-10:]} reads unanswered: no line this resolve or another writer added "
+            f"is one option's words (ship | hold). If the answer is one of them, "
+            f"`symbion undo {ids[1][-10:]}`") in err, err
     assert run("undo", ids[1][-10:], store_dir=tmp_path) == 0
     assert run("resolve", ids[2], "--body", "neither, in prose", store_dir=tmp_path) == 0
     assert "reads unanswered" not in capsys.readouterr().err, "once a session"
+    # Two options with a line each: the reason was false, and its undo looped (audit, 2026-11-28)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s2")
+    run("add", "question", "--target", "project", "--body", "four?", "--option", "ship",
+        "--option", "hold", store_dir=tmp_path)
+    q = capsys.readouterr().out.strip()
+    run("supersede", q, "--append", "--body", "hold", "--author", "human", store_dir=tmp_path)
+    capsys.readouterr()
+    assert run("resolve", q, "--body", "ship", store_dir=tmp_path) == 0
+    err = capsys.readouterr().err
+    assert (f"note: {q[-10:]} reads unanswered: more than one option has a line of its own "
+            f"(ship | hold), so none reads as the answer\n") in err and "undo" not in err, err
 
 
 def test_option_refuses_a_fourth_and_any_kind_but_question(tmp_path, capsys):
@@ -9591,6 +9739,23 @@ def test_the_askers_new_text_names_the_options_it_keeps(tmp_path, capsys, monkey
                                                                "--prepend", "--body", "All?")
     assert said not in edit(9, "--append", "--body", "In prose.", "--option", "")
     assert said not in edit(10, "--append", "--body", "Still prose.")
+
+
+def test_the_askers_pick_below_someone_elses_words_reads_answered(tmp_path, capsys):
+    """Once someone else wrote below a person's question, the GUI draws the
+    person the answer row, and their pick read `options:` on every surface,
+    with a note that took it for a changed ask (the user, 2026-11-28)."""
+    assert run("add", "question", "--target", "project", "--body", "Which port?", "--option",
+               "80", "--option", "8080", "--author", "ada", store_dir=tmp_path) == 0
+    nid = capsys.readouterr().out.strip()
+    assert run("supersede", nid, "--append", "--body", "Which do you want?", store_dir=tmp_path) == 0
+    capsys.readouterr()
+    assert run("supersede", nid, "--append", "--body", "80", "--author", "ada",
+               store_dir=tmp_path) == 0
+    assert "still offers the user the options" not in capsys.readouterr().err
+    assert run("show", nid, store_dir=tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "    answered: 80\n" in out and "options:" not in out, out
 
 
 def test_add_help_gives_the_option_cap_the_write_enforces(tmp_path, capsys):

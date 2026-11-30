@@ -181,25 +181,42 @@ def picked(n, by_id) -> str | None:
     """The option a question's body gives on a line of its own, below its
     first line: an answer button writes the option's words alone. None when
     no option, or more than one, has such a line; no answered question had
-    two (2026-11-11). Only a line a later version added counts, each as often
-    as it was added: a default the question stated on a line of its own read
-    as its answer (audit, 2026-11-12). The asker's own later lines are its
-    text, a default appended later included, except in the version that
-    resolves it: an agent relays the user's answer there (audit, 2026-11-21).
-    None with no chain, `by_id`."""
+    two (2026-11-11). None with no chain, `by_id`."""
+    found = picks(n, by_id)
+    return found[0] if len(found) == 1 else None
+
+
+def picks(n, by_id) -> list:
+    """Each option `picked` reads on a line of its own, in the options'
+    order. Only a line a later version added counts, each as often as it was
+    added: a default the question stated on a line of its own read as its
+    answer (audit, 2026-11-12). The asker's own later lines are its text, a
+    default appended later included (audit, 2026-11-21), except in the
+    version that resolves it, where an agent relays the user's answer, and
+    in a reply to someone else's newer words that adds one line, as the
+    answer button writes: the GUI draws the asker an answer row once someone
+    else wrote below, and the asker's pick there read `options:`; an
+    asker's explanation that ended on an option's line is no pick (the user,
+    2026-11-28). Empty with no chain, `by_id`."""
     if by_id is None:
-        return None
+        return []
     key = answer_key
 
     def added(new, old):
         return Counter(map(key, (new.body or "").splitlines())) - Counter(map(key, (old.body or "").splitlines()))
     chain = list(_chain(by_id, n))
-    answers = sum((added(new, old) for new, old in pairwise(chain)
+
+    def last_word(i):
+        # The author of the newest version before chain[i] that changed text, else the asker.
+        return next((new.author for new, old in pairwise(chain[i + 1:]) if new.body != old.body),
+                    chain[-1].author)
+    answers = sum((added(new, old) for i, (new, old) in enumerate(pairwise(chain))
                    if new.author != chain[-1].author
+                   or new.author != last_word(i)
+                   and sum(c for k, c in added(new, old).items() if k) == 1
                    or S.read_status(new) == "resolved" and S.read_status(old) != "resolved"), Counter())
     lines = Counter(key(line) for line in (n.body or "").splitlines()[1:]) & answers
-    found = [o for o in n.options or () if key(o) in lines]
-    return found[0] if len(found) == 1 else None
+    return [o for o in n.options or () if key(o) in lines]
 
 
 def age_phrase(stamp: str) -> str:
@@ -376,9 +393,12 @@ def waits(reader, by_id, n) -> bool:
     a request, or an answer to the reader's own row. One the reader wrote
     last is answered, though someone else raised it. A pre-registration asks
     for nothing until it comes due, when the due block prints it: one in the
-    user's words read `waits on you` for days (2026-10-14)."""
+    user's words read `waits on you` for days (2026-10-14). A parked row asks
+    for nothing either: the user's own ideas, and one an agent wrote in their
+    words, led every later session (2026-11-26). Its due date and the block
+    of rows by others still print it."""
     return S.read_status(n) == "open" and not (n.spec.status and n.spec.verdict) \
-        and wrote_it(reader, _worded(reader, by_id, n).author)
+        and not n.spec.parked and wrote_it(reader, _worded(reader, by_id, n).author)
 
 
 def asks(reader, by_id, n) -> bool:

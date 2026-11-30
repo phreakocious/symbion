@@ -637,6 +637,7 @@ def test_init_without_yes_on_a_set_up_project_has_nothing_to_change(repo, tmp_pa
     ("cache/\n", ".lock, .tmp.*", "cache/\n.lock\n.tmp.*\n"),
     ("cache/", ".lock, .tmp.*", "cache/\n.lock\n.tmp.*\n"),   # no final newline: cache/ stays whole
     (".lock\n", ".tmp.*", ".lock\n.tmp.*\n"),
+    (None, ".lock, .tmp.*", ".lock\n.tmp.*\n"),   # none: the file init writes is named too
 ])
 def test_init_makes_an_existing_repo_a_store_and_says_so(repo, tmp_path, capsys, ignore, added,
                                                          after):
@@ -644,12 +645,14 @@ def test_init_makes_an_existing_repo_a_store_and_says_so(repo, tmp_path, capsys,
     `created DIR (the store: a git repo)`: init created neither, and kept the
     history. Its `.gitignore`, which init wrote only when absent, lacked the
     lock, so the next `commit` took `.lock` (2026-11-26). init says it makes
-    the repo a store, adds each missing line, and leaves files and history."""
+    the repo a store, adds each missing line, and leaves files and history. With
+    no `.gitignore`, the list named none, and `--yes` wrote one (audit, 2026-11-28)."""
     s = tmp_path / "vault"
     s.mkdir()
     _git(s, "init", "-q", "-b", "main")
     (s / "a.md").write_text("mine\n")
-    (s / ".gitignore").write_text(ignore)
+    if ignore is not None:
+        (s / ".gitignore").write_text(ignore)
     _git(s, "add", "-A")
     _git(s, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "v0")
     head = subprocess.run(["git", "-C", str(s), "rev-parse", "HEAD"], capture_output=True,
@@ -659,7 +662,8 @@ def test_init_makes_an_existing_repo_a_store_and_says_so(repo, tmp_path, capsys,
     assert run("init", store_dir=s) == 1
     out = capsys.readouterr().out
     assert f"will make {adopt}" in out and f"will add {add}" in out, out
-    assert "will create" not in out and (s / ".gitignore").read_text() == ignore
+    assert "will create" not in out
+    assert (s / ".gitignore").read_text() == ignore if ignore else not (s / ".gitignore").exists()
     assert run("init", "--yes", store_dir=s) == 0
     out = capsys.readouterr().out
     assert f"made {adopt}" in out and f"added {add}" in out, out
@@ -685,7 +689,8 @@ def test_init_makes_a_dir_with_files_a_store_and_says_so(repo, tmp_path, capsys)
     assert run("init", store_dir=s) == 1
     out = capsys.readouterr().out
     assert f"will make {s} a store: git init there, and its files stay" in out, out
-    assert "will create" not in out and "will add" not in out
+    assert f"will add .lock, .tmp.* to {s / '.gitignore'}" in out, out
+    assert "will create" not in out
 
 
 def test_a_write_adds_the_lines_a_store_gitignore_lacks(tmp_path):

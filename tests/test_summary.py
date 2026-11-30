@@ -1427,3 +1427,12 @@ def test_picked_is_the_one_option_on_a_line_of_its_own_below_the_question():
     # ... but the version that resolves it relays the user's answer
     assert chain(("claude", "resolved", "\nhold")) == "hold"
     assert chain(("claude", "resolved", ""), ("claude", "resolved", "\nship")) is None
+    # ... and so does the asker's one-line reply to someone else's newer words:
+    # the GUI draws the asker an answer row then, and its pick read `options:`.
+    # An explanation that ends on an option's line is no pick (the user,
+    # 2026-11-28). An edit that changed no text is no one's word.
+    asked = ("human", "open", "\nWhich one do you want?")
+    assert chain(asked, ("claude", "open", "\nship")) == "ship"
+    assert chain(asked, ("claude", "open", "\nShip means today. I would take:\nship")) is None
+    assert chain(("human", "open", ""), ("claude", "open", "\nhold")) is None
+    assert chain(asked, ("claude", "open", ""), ("claude", "open", "\nship")) == "ship"
