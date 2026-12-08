@@ -546,7 +546,8 @@ to an entry stays good (`serve` prints it, and `--port` picks another). It has:
 - a search box (`/`): its text filters the page as you type, and Enter
   searches the whole store (every word, literally, in any case, a phrase in
   double quotes as one word, or a pasted entry id), as a pause in the typing
-  does on a page of entries once none of them matches;
+  does on a page of entries once none of them matches; a retired record
+  that matches by its words is left off, and counted;
 - a palette (`⌘K`, or `Ctrl K`): the places, the top bar's actions, and
   entries by words or by an id's tail, here first, then a count and a link
   for every other store a `serve` runs on. Enter peeks at an entry here, and

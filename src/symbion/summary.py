@@ -429,6 +429,14 @@ def starred(notes):
     return [n for n in notes if is_starred(n)]
 
 
+def retired(n) -> bool:
+    """A note or a record nobody wants to see: tagged `retired` and with no
+    status to resolve. It leaves the GUI's boards and All entries, and its
+    tag or its id still lists it (the user, 2026-12-08). On a status kind the
+    tag is a resolve's outcome, a rejected idea, and hides nothing."""
+    return "retired" in n.tags and not n.spec.status
+
+
 # The empty state is the onboarding surface:
 # it prints while the store holds zero rows and never again, so it is bounded
 # by store state, not by a session the tool does not keep.
@@ -1425,7 +1433,8 @@ def render_summary(d: dict, paint=plain, person: bool = False) -> str:
         out.append("  " + paint(f"+{_count(d['others_elided'], 'more other side')} (--full)", "meta"))
     if d.get("gui"):
         out.append(f"  symbion serve: {d['gui']}" + ("" if person else
-                   f"; when you point the user at an entry, link it: {d['gui']}/notes?id=<id>"))
+                   f"; when you point the user at an entry, link it: "
+                   f"{d['gui']}/notes?id=<id, or its 10-character tail>"))
     if d.get("store") and d.get("rows") == 0:
         # The line below says where the skill is; an empty store needs it most
         # (an agy session saw only the parenthesis, 2026-11-11).

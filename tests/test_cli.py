@@ -120,6 +120,33 @@ def test_author_default_precedence_chain(monkeypatch):
     assert api.author_default() == "user"
 
 
+def test_the_users_words_sign_with_the_stores_git_name(tmp_path, capsys, monkeypatch):
+    """A project that commits as its agent sets its own user.name to the
+    agent's, so `--author "$(git config user.name)"`, read in the project,
+    signed the user's words with the agent's name (the 0.16.0 docs review,
+    2026-11-13). `--author @user` reads the store's, as the GUI signs, and so
+    does the default a terminal's write falls back to."""
+    proj, notes = tmp_path / "proj", tmp_path / "proj-notes"
+    _git(tmp_path, "init", "-q", str(proj))
+    _git(proj, "config", "user.name", "Agent")
+    store.ensure_store(notes)
+    _git(notes, "config", "user.name", "Person")
+    monkeypatch.chdir(proj)
+    assert run("add", "note", "--target", "project", "--author", "@user", "--body",
+               "the user's own words", store_dir=notes) == 0
+    assert run("add", "note", "--target", "project", "--body", "typed at a terminal",
+               store_dir=notes) == 0
+    rows = notes / "rows.jsonl"
+    rows.write_text(json.dumps({"kind": "note", "target": "project", "author": "@user",
+                                "body": "a batch row in the user's words"}) + "\n")
+    assert run("add", "--from-json", str(rows), store_dir=notes) == 0
+    assert [n.author for n in store.load(notes)] == ["Person"] * 3
+    capsys.readouterr()
+    assert run("list", "--author", "@user", store_dir=notes) == 0
+    assert capsys.readouterr().out.startswith("3 of 3 match --author Person\n")
+    assert api.author_default(tmp_path / "not-made-yet") == "Agent", "no store yet: the caller's"
+
+
 def test_add_echoes_the_new_id(tmp_path, capsys):
     assert run("add", "--kind", "decision", "--type", "project",
                "--body", "b", store_dir=tmp_path) == 0
@@ -692,7 +719,7 @@ def test_a_write_whose_text_runs_past_500_chars_says_so(tmp_path, capsys, monkey
     assert said not in err("supersede", nid, "--append", "--body", "a short addition")
     assert said not in err("supersede", nid, "--add-tag", "t"), "no text, however long the body"
     body = "word " * 200
-    assert said in err("supersede", nid, "--body", body), "a rewrite in new words"
+    assert said in err("supersede", nid, "--drop-added", "--body", body), "a rewrite in new words"
     fixed = body[:500] + "a fixed phrase " + body[500:]
     assert said not in err("supersede", nid, "--body", fixed), \
         "a phrase fixed inside a long body is a short write (2026-10-16: a 60-char fix read 1256)"
@@ -976,6 +1003,25 @@ def test_rename_names_the_rows_whose_body_still_names_the_old_name(repo, tmp_pat
     assert run("rename", "a", "b", "--type", "item", store_dir=s) == 0
     err = capsys.readouterr().err
     assert "a is still in the body of 1 entry:" in err and r"(list --grep '(?-i:\ba\b)')" in err, err
+
+
+def test_rename_names_a_body_that_names_the_old_files_last_part(tmp_path, capsys):
+    """Bodies cite a file by its last part: a rename named the bodies with the
+    whole path and missed those that named the file alone, a gotcha among
+    them (2026-12-04). They get a line of their own, since another file may
+    share that part."""
+    s = tmp_path / "s"
+    full = _add(s, capsys, "note", "--target", "item:a", "--body", "see lib/old-parse.py")
+    short = _add(s, capsys, "note", "--target", "item:b", "--body", "old-parse.py traps")
+    _add(s, capsys, "note", "--target", "item:lib/old-parse.py", "--body", "on it")
+    _add(s, capsys, "note", "--target", "item:c", "--body", "y-old-parse.pyc is other")
+    assert run("rename", "lib/old-parse.py", "lib/old_parse.py", "--type", "item", store_dir=s) == 0
+    err = _sans_pending(capsys.readouterr().err)
+    assert f"note: lib/old-parse.py is still in the body of 1 entry: {full}; " in err, err
+    assert (f"note: old-parse.py, the old name's last part, is in the body of 1 more entry: "
+            f"{short}; another file may share it, so check each") in err, err
+    assert run("rename", "a", "a2", "--type", "item", store_dir=s) == 0
+    assert "last part" not in capsys.readouterr().err, "a name with no / has no last part"
 
 
 def test_rename_names_a_body_that_names_the_old_name_in_its_case(tmp_path, capsys):
@@ -2615,8 +2661,8 @@ def test_a_dirty_write_says_its_row_follows_the_commit_of_its_tree(repo, tmp_pat
     out, err = capsys.readouterr()
     assert ("note: the tree has 1 uncommitted path (scratch), so this check entry reads "
             "`unverifiable (dirty tree)` until one commit holds this exact tree, each of "
-            "those paths as it is now, and then `committed as SHA`. An edit before that "
-            "commit keeps it unverifiable. A run outside the repo takes --external") in err, err
+            "those paths as it is now and no other path changed or added, and then "
+            "`committed as SHA`. A run outside the repo takes --external") in err, err
     assert " undo " not in err and "re-run" not in err
     _git(repo, "add", "-A")
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "fix")
@@ -3857,6 +3903,78 @@ def test_a_body_file_that_reads_nothing_writes_nothing(tmp_path, capsys, monkeyp
     assert store.load(tmp_path) == before
 
 
+def _kept_body(err: str) -> tuple[str, Path | None]:
+    """The refusal's last line, and the file it says keeps the body."""
+    last = err.rstrip("\n").splitlines()[-1]
+    m = re.search(r"the body read from stdin is kept: retry with --body-file (.+)$", last)
+    return last, m and Path(shlex.split(m[1])[0])
+
+
+def test_a_refused_write_keeps_its_stdin_body_for_the_retry(tmp_path, capsys, monkeypatch):
+    """A refusal found after the heredoc was read (an option over 60
+    characters) made the retry send the whole body again (dogfood,
+    2026-11-07 to 12-01). The refusal's own line names a file that holds
+    the body, so `2>&1 | tail -1` keeps both, and the retry reads it. A
+    body given inline keeps nothing: the decision was stdin's."""
+    body = "Which parser should the import use?\n\nThe old one drops `$HOME` lines.\n"
+    monkeypatch.setattr("sys.stdin", io.StringIO(body))
+    assert run("add", "question", "--target", "project", "--option", "x" * 61,
+               "--body-file", "-", store_dir=tmp_path) == 1
+    last, kept = _kept_body(capsys.readouterr().err)
+    assert last.startswith("add: nothing was written: option 1 is over 60 characters"), last
+    assert kept and kept.read_text(encoding="utf-8") == body, last
+    assert store.load(tmp_path) == []
+    assert run("add", "question", "--target", "project", "--option", "x" * 60,
+               "--body-file", str(kept), store_dir=tmp_path) == 0
+    assert store.load(tmp_path)[0].body == body
+    capsys.readouterr()
+
+    nid = store.load(tmp_path)[0].id
+    assert run("supersede", nid, "--append", "--body", "an answer below", store_dir=tmp_path) == 0
+    capsys.readouterr()
+    monkeypatch.setattr("sys.stdin", io.StringIO("a whole new question"))
+    assert run("supersede", nid, "--body-file", "-", store_dir=tmp_path) == 1
+    last, kept = _kept_body(capsys.readouterr().err)
+    assert last.startswith("error: --body replaces the whole text"), last
+    assert kept and kept.read_text(encoding="utf-8") == "a whole new question", last
+
+    assert run("add", "question", "--target", "project", "--option", "x" * 61,
+               "--body", "inline", store_dir=tmp_path) == 1
+    last, kept = _kept_body(capsys.readouterr().err)
+    assert last.startswith("add: nothing was written: option 1") and kept is None, last
+
+
+def test_a_refusal_the_command_prints_keeps_the_body_too(tmp_path, capsys, monkeypatch):
+    """A verb that prints its own refusal names the kept body on that line;
+    one this file does not mark gets it on the line after. A write that
+    landed before a later error keeps nothing: its retry would write the
+    entry twice."""
+    nid = _add(tmp_path, capsys, "task", "--target", "project", "--body", "the task")
+    monkeypatch.setattr("sys.stdin", io.StringIO("a note on it"))
+    assert run("supersede", nid, "--append", "--ref", "nosuchtype:x", "--body-file", "-",
+               store_dir=tmp_path) == 1
+    last, kept = _kept_body(capsys.readouterr().err)
+    assert last.startswith("supersede: ") and kept, last
+    assert kept.read_text(encoding="utf-8") == "a note on it"
+
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_with_kept_body", lambda msg: msg)
+        m.setattr("sys.stdin", io.StringIO("a third note on it"))
+        assert run("supersede", nid, "--append", "--ref", "nosuchtype:x", "--body-file", "-",
+                   store_dir=tmp_path) == 1
+        last, kept = _kept_body(capsys.readouterr().err)
+        assert last.startswith("symbion: the body read from stdin is kept") and kept, last
+
+    def late(*a, **k):
+        raise ValueError("a note after the write failed")
+    monkeypatch.setattr(cli, "_name_unknown_ids", late)
+    monkeypatch.setattr("sys.stdin", io.StringIO("a second note on it"))
+    assert run("supersede", nid, "--append", "--body-file", "-", store_dir=tmp_path) == 1
+    last, kept = _kept_body(capsys.readouterr().err)
+    assert last == "error: a note after the write failed" and kept is None, last
+    assert store.chain_tip(store.load(tmp_path), nid).body.endswith("a second note on it")
+
+
 @pytest.mark.parametrize("flag", ["--append-file", "--prepend-file"])
 def test_a_mode_file_that_reads_nothing_names_its_own_flag(tmp_path, capsys, monkeypatch,
                                                            flag):
@@ -4861,6 +4979,10 @@ def test_supersede_takes_append_file_and_prepend_file(tmp_path, capsys, monkeypa
     (["list", "--grep", "--", "--ref|x"], "a value that starts with - goes after =: '--grep=--ref|x'"),
     (["arc", "show", "abc"], "no `arc show`: `list --arc ID` lists an arc's entries, "
                              "`arc todo ID` its open boxes"),
+    # the summary prints an arc's id, and `arc ID` was the next command typed (2026-12-06)
+    (["arc", "audit-1"], "invalid choice: 'audit-1' (choose from "),   # a typo keeps the verbs
+    (["arc", "audit-1"], "; if 'audit-1' is an arc's id, `arc todo audit-1` lists its open boxes "
+                         "and `list --arc audit-1` all its entries"),
     # reported as `symbion list: error: argument --id` (2026-10-09 review)
     (["show"], "symbion show: error: the following arguments are required: id"),
     (["show", "--json"], "symbion show: error: the following arguments are required: id"),
@@ -5122,6 +5244,21 @@ def test_a_new_item_a_letter_off_a_stored_one_says_did_you_mean(tmp_path, capsys
     assert "did you mean 'nightly run 2099-01-07'?" in capsys.readouterr().err, "case is no series"
 
 
+def test_a_new_item_a_stored_item_holds_says_so(tmp_path, capsys):
+    """A new target whose name a stored item's name holds is near it too: a
+    fuzzy match missed `relay` beside `relay: the listener on port 9000`, and
+    the bet was filed on a new item at exit 0 (2026-12-02). A tag of that
+    name is no stored item."""
+    run("add", "note", "--target", "item:relay: the listener on port 9000", "--tag", "relay",
+        "--body", "the box", store_dir=tmp_path)
+    capsys.readouterr()
+    assert run("add", "task", "--target", "item:relay", "--body", "a bet", store_dir=tmp_path) == 0
+    assert ("note: no other entry names item:relay; these contain it: "
+            "item:relay: the listener on port 9000 (1 entry)") in capsys.readouterr().err
+    assert run("add", "task", "--target", "item:quiet thread", "--body", "x", store_dir=tmp_path) == 0
+    assert "no other entry names" not in capsys.readouterr().err
+
+
 def test_a_new_item_that_differs_in_separators_says_did_you_mean(tmp_path, capsys):
     """A space, `-` and `_` fold as case does: `item:RUN_2099_01_05` beside a
     stored `item:run 2099-01-05` scored 0.79 and said nothing."""
@@ -5306,6 +5443,21 @@ def test_a_time_ahead_of_the_writes_clock_says_so(tmp_path, capsys, monkeypatch)
                       ("At 00:07Z 10-12 hrs.", "00:07Z"), ("At 00:08Z 10-20 secs.", "00:08Z")):
         assert run("add", "note", "--target", "project", "--body", body, store_dir=tmp_path) == 0
         assert f"note: {tok} is later than this write's clock, 23:55Z" in capsys.readouterr().err, body
+
+
+def test_a_time_as_date_u_prints_it_is_read_too(tmp_path, capsys, monkeypatch):
+    """`date -u` prints `Sat Jan 10 04:15:02 UTC 2026`, and a time copied from
+    it, or typed in its shape (`04:2x UTC`), was never read: the check took
+    only `HH:MMZ` (2026-12-01)."""
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T04:09:30+00:00")
+    for body, tok in (("Read Sat Jan 10 04:15:02 UTC 2026.", "04:15:02 UTC"),
+                      ("Read 04:2x UTC on the box.", "04:2x UTC"),
+                      ("Ran at 04:16:40Z.", "04:16:40Z")):
+        assert run("add", "note", "--target", "project", "--body", body, store_dir=tmp_path) == 0
+        assert f"note: {tok} is later than this write's clock, 04:09Z" in capsys.readouterr().err, body
+    assert run("add", "note", "--target", "project", "--body", "Read 04:05:02 UTC.",
+               store_dir=tmp_path) == 0
+    assert "is later than this write's clock" not in capsys.readouterr().err
 
 
 def test_a_pre_registration_with_a_time_ahead_of_the_clock_is_refused_once(tmp_path, capsys,
@@ -6053,7 +6205,7 @@ def test_the_line_someone_else_added_prints_below_the_lead(tmp_path, capsys, mon
     w("supersede", noted, "--add-tag", "x", "--author", "alice")    # adds no line
     gone = w("add", "task", "--target", "item:gone", "--body", "g")
     gone = w("supersede", gone, "--append", "--body", "an answer", "--author", "alice")
-    w("supersede", gone, "--body", "g, rewritten without it")
+    w("supersede", gone, "--drop-added", "--body", "g, rewritten without it")
     mine = w("add", "task", "--target", "item:mine", "--body", "m")
     w("supersede", mine, "--append", "--body", "my own amendment")
     led = w("add", "task", "--target", "item:led", "--body", "l")
@@ -7161,7 +7313,7 @@ def test_push_sends_the_store_to_origin_and_names_what_it_leaves(tmp_path, capfd
     r = subprocess.run([sys.executable, "-m", "symbion", "--dir", str(store_dir), "push"],
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert r.returncode == 0 and gitref.unpushed(store_dir) == 0, r.stdout
-    assert re.search(r"\npushed 1 commit to origin\nnot in this push: 1 entry \(user 1\) not yet "
+    assert re.search(r"\npushed 1 commit to origin\nnot in this push: 1 entry \(1 by user\) not yet "
                      r"in the store's git \(symbion --dir \S+ commit\)\n\Z", r.stdout), r.stdout
     assert "not pushed" not in r.stdout, r.stdout
     capfd.readouterr()
@@ -7173,8 +7325,9 @@ def test_a_write_in_one_stream_counts_the_notes_above_its_id(tmp_path):
     """One pipe takes both streams in an agent's shell, and holds stdout to the
     end, so a write's id prints below its notes: `2>&1 | tail -1` kept the id
     alone, and the notes went unread (2026-11-23). The id's line counts the
-    lines above it but the `not committed` line every write ends on; with no
-    other note, or with stdout apart, the id stands bare."""
+    lines above it but the `not committed` line every write ends on, and holds
+    each warning itself (2026-12-01); with no other note, or with stdout apart,
+    the id stands bare."""
     store.ensure_store(tmp_path)
 
     def write(body, err=subprocess.STDOUT):
@@ -7186,11 +7339,15 @@ def test_a_write_in_one_stream_counts_the_notes_above_its_id(tmp_path):
     r = write("cites 999999-abc")
     *above, last = r.stdout.splitlines()
     notes = _sans_pending("".join(f"{ln}\n" for ln in above)).splitlines()
-    assert r.returncode == 0 and len(above) > len(notes) > 0, r.stdout
-    assert "no entry in this store matches 999999-abc" in notes[0], r.stdout
-    # Where a pipe has no file id the two streams never read as one: the id stays bare.
-    count = "" if _pipe_has_no_id() else rf"  \({summ._count(len(notes), 'line')} of notes above\)"
-    assert re.fullmatch(rf"\d{{8}}-\d{{6}}-\d{{6}}-[0-9a-f]{{3}}{count}", last), r.stdout
+    assert r.returncode == 0, r.stdout
+    warning = "note: no entry in this store matches 999999-abc (cited in the body)"
+    if _pipe_has_no_id():     # the two streams never read as one: the id stays bare
+        assert warning in notes[0] and re.fullmatch(r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}", last)
+    else:                     # a warning moves onto the id's line, where `tail -1` keeps it
+        count = rf"  \({summ._count(len(notes), 'line')} of notes above\)" if notes else ""
+        assert re.fullmatch(rf"\d{{8}}-\d{{6}}-\d{{6}}-[0-9a-f]{{3}}  {re.escape(warning)}{count}",
+                            last), r.stdout
+        assert not any("999999-abc" in ln for ln in above), r.stdout
     r = write("a plain note")
     *above, last = r.stdout.splitlines()
     assert r.returncode == 0 and "not committed" in above[-1], r.stdout
@@ -7207,6 +7364,126 @@ def test_a_write_in_one_stream_counts_the_notes_above_its_id(tmp_path):
     *above, last = r.stdout.splitlines()
     assert r.returncode == 0 and "seeded 2 new task(s)" in above, r.stdout
     assert re.fullmatch(r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}", last), r.stdout
+
+
+def test_a_seed_dry_run_in_one_stream_keeps_its_notes_off_its_names(tmp_path):
+    """A dry run lists names, not ids: its last name took the run's warnings,
+    as if they were part of the name (review, 2026-12-01)."""
+    store.ensure_store(tmp_path)
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    (tmp_path / "docs" / "guide-x.md").write_text("x\n")
+    arc = store.create_arc(tmp_path, "a", "", "doc").id
+    r = _one_stream(tmp_path, "arc", "seed", arc, "--scope", "doc", "--name", "guide", "--dry-run")
+    assert r.returncode == 0, r.stdout
+    assert r.stdout.splitlines()[-1] == "guide-x.md", r.stdout
+    assert "'guide' resolved to 'guide-x.md'" in r.stdout, r.stdout
+
+
+def _one_stream(store_dir, *args):
+    """A symbion run whose stdout and stderr are one pipe, as in an agent's shell."""
+    return subprocess.run([sys.executable, "-m", "symbion", "--dir", str(store_dir), *args],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True)
+
+
+@pytest.mark.skipif(_pipe_has_no_id(), reason="a pipe with no file id never reads as one stream")
+def test_a_write_in_one_stream_puts_an_unknown_commit_on_the_id_line(repo, tmp_path):
+    """A resolve stored `--ref commit:<typo>`; git's word on it printed above the
+    id, `2>&1 | tail -1` dropped it, and the session reported that symbion said
+    nothing (2026-11-30). The warning prints on the id's line instead."""
+    store.ensure_store(tmp_path / "s")
+    r = _one_stream(tmp_path / "s", "add", "note", "--target", "project:", "--ref",
+                    "commit:deadbee", "--body", "x")
+    *above, last = r.stdout.splitlines()
+    assert r.returncode == 0, r.stdout
+    assert re.match(r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}  note: git does not know commit 'deadbee'",
+                    last), r.stdout
+    assert not any("deadbee" in ln for ln in above), r.stdout
+
+
+def test_a_failed_write_in_one_stream_still_prints_its_warning(repo, tmp_path):
+    """A warning held for the id's line prints anyway when the write fails and
+    no id comes, where it printed, above the refusal: `tail -1` keeps the
+    refusal, not a line that reads as a write that landed (review, 2026-12-01)."""
+    store.ensure_store(tmp_path / "s")
+    r = _one_stream(tmp_path / "s", "supersede", "999999-zzz", "--ref", "commit:deadbee")
+    *above, last = r.stdout.splitlines()
+    assert r.returncode == 1 and last.startswith("no entry found: 999999-zzz"), r.stdout
+    assert "note: git does not know commit 'deadbee' here; taken as typed" in above, r.stdout
+    # A refusal raised past the verb, in main's own except clauses
+    (tmp_path / "s" / "symbion.toml").write_text(
+        '[catalogs]\nfile = "git ls-files --cached --others"\n')
+    for f in ("main.py", "src/abc.py", "tests/test_abc.py"):
+        (repo / f).parent.mkdir(exist_ok=True)
+        (repo / f).write_text("")
+    r = _one_stream(tmp_path / "s", "add", "note", "--target", "file:mai", "--ref", "file:abc.py",
+                    "--body", "x")
+    *above, last = r.stdout.splitlines()
+    assert r.returncode == 1 and last.startswith("error: ref 'abc.py' matches 2"), r.stdout
+    assert any("'mai' resolved to 'main.py'" in ln for ln in above), r.stdout
+
+
+_ID = r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}"
+
+
+@pytest.mark.skipif(_pipe_has_no_id(), reason="a pipe with no file id never reads as one stream")
+def test_a_batch_in_one_stream_puts_its_warnings_on_the_last_id_line(tmp_path):
+    """Each warning of a batch goes on its last id's line; the ids before stand bare."""
+    store.ensure_store(tmp_path / "s")
+    src = tmp_path / "rows.jsonl"
+    src.write_text('{"kind": "note", "target": {"type": "project"}, "body": "cites 999999-abc"}\n'
+                   '{"kind": "note", "target": {"type": "project"}, "body": "b", '
+                   '"refs": [{"type": "item", "name": "brand-new-thing"}]}\n')
+    r = _one_stream(tmp_path / "s", "add", "--from-json", str(src))
+    lines = r.stdout.splitlines()
+    ids = [i for i, ln in enumerate(lines) if re.match(_ID, ln)]
+    assert r.returncode == 0 and len(ids) == 2 and ids[1] == len(lines) - 1, r.stdout
+    assert re.fullmatch(_ID, lines[ids[0]]), r.stdout
+    assert "no entry in this store matches 999999-abc" in lines[-1], r.stdout
+    assert "no other entry names item:brand-new-thing" in lines[-1], r.stdout
+
+
+@pytest.mark.skipif(_pipe_has_no_id(), reason="a pipe with no file id never reads as one stream")
+def test_a_twin_in_one_stream_says_nothing_written_on_its_id_line(tmp_path):
+    store.ensure_store(tmp_path / "s")
+    args = ("add", "note", "--target", "project:", "--body", "the same words")
+    first = _one_stream(tmp_path / "s", *args).stdout.splitlines()[-1].split()[0]
+    r = _one_stream(tmp_path / "s", *args)
+    assert r.returncode == 0 and r.stdout.splitlines()[-1].startswith(
+        f"{first}  note: an identical entry is already stored: {first}; nothing written"), r.stdout
+
+
+@pytest.mark.skipif(_pipe_has_no_id(), reason="a pipe with no file id never reads as one stream")
+def test_a_warning_with_a_newline_stays_on_one_line(repo, tmp_path):
+    """The gotcha-lead warning is a header and one line per entry: held, it is
+    one line."""
+    store.ensure_store(tmp_path / "s")
+    (tmp_path / "s" / "symbion.toml").write_text(
+        '[catalogs]\nfile = "git ls-files --cached --others"\n')
+    (repo / "main.py").write_text("")       # the hook matches a name of 4 or more characters
+    r = _one_stream(tmp_path / "s", "add", "note", "--target", "file:main.py", "--tag", "gotcha",
+                    "--body", "x" * 300)
+    *above, last = r.stdout.splitlines()
+    assert r.returncode == 0 and "the gotcha hook shows a session" in last, r.stdout
+    assert "first paragraph 300 chars" in last, r.stdout
+    assert not any(ln.startswith("  ") for ln in above), r.stdout
+
+
+@pytest.mark.skipif(_pipe_has_no_id(), reason="a pipe with no file id never reads as one stream")
+def test_a_write_in_one_stream_names_news_ids_on_its_id_line(tmp_path, monkeypatch):
+    """The user's answer reached a session only as news above a write's id,
+    which `tail -1` dropped; the block stays, and the id's line names each id."""
+    monkeypatch.setenv("SYMBION_AUTHOR", "agent")
+    s = tmp_path / "s"
+    store.ensure_store(s)
+    _one_stream(s, "add", "task", "--target", "project:", "--body", "mine")
+    theirs = _one_stream(s, "add", "note", "--target", "project:", "--body", "the user's words",
+                         "--author", "human").stdout.splitlines()[-1].split()[0]
+    r = _one_stream(s, "add", "task", "--target", "project:", "--body", "later")
+    *above, last = r.stdout.splitlines()
+    assert "note: written by someone else since your previous write:" in above, r.stdout
+    assert re.fullmatch(rf"{_ID}  1 new from others: {theirs[-10:]}  \(\d+ lines? of notes above\)",
+                        last), r.stdout
 
 
 def test_a_refused_push_of_a_store_not_shared_names_the_git_that_takes_origins_commits(
@@ -7258,10 +7535,22 @@ def test_commit_counts_its_rows_by_author(tmp_path, capsys, monkeypatch):
             store_dir=tmp_path)
     capsys.readouterr()
     assert run("commit", "-m", "ada's work", store_dir=tmp_path) == 0
-    assert "committed: entries ada 2, codex 1" in capsys.readouterr().out
+    assert "committed: entries 2 by ada, 1 by codex" in capsys.readouterr().out
     msg = subprocess.run(["git", "-C", str(tmp_path), "log", "-1", "--format=%B"],
                          capture_output=True, text=True).stdout
     assert msg.strip() == "ada's work\n\nRows: ada 2, codex 1", msg
+
+
+def test_a_write_names_each_writer_by_count_then_name(tmp_path, capsys, monkeypatch):
+    """"1 entry not committed (Dana 1)" read as a code to agents that were not
+    Dana (a skill trial, 2026-12-08). A line says `1 by NAME`, a name with a
+    space whole; the `Rows:` trailer keeps its form."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
+    run("add", "--kind", "note", "--type", "project", "--body", "x", "--author", "Dana Smith",
+        store_dir=tmp_path)
+    assert "note: 1 entry not committed (1 by Dana Smith): " in capsys.readouterr().err
+    assert store.by_author("") == ""
+    assert store.by_author("ada 2, odd") == "2 by ada, odd"           # a part with no count
 
 
 def test_commit_names_the_files_it_takes_beside_the_rows(tmp_path, capsys, monkeypatch):
@@ -7277,7 +7566,7 @@ def test_commit_names_the_files_it_takes_beside_the_rows(tmp_path, capsys, monke
     (tmp_path / "tools" / "measure.py").write_text("print(1)\n")
     capsys.readouterr()
     assert run("commit", store_dir=tmp_path) == 0
-    assert "committed: entries ada 1; 1 file: tools/measure.py\n" in capsys.readouterr().out
+    assert "committed: entries 1 by ada; 1 file: tools/measure.py\n" in capsys.readouterr().out
     for name in ("a ä.md", "b.md", "c.md", "d.md"):
         (tmp_path / "tools" / name).write_text("plan\n")
     assert run("commit", store_dir=tmp_path) == 0
@@ -7302,16 +7591,16 @@ def test_commit_names_a_committed_line_gone_from_notes_jsonl(tmp_path, capsys, m
     capsys.readouterr()
     assert run("commit", "--dry-run", store_dir=tmp_path) == 0
     assert capsys.readouterr().out == (
-        f"would commit: entries user 1\n  {kept[-10:]}  user  note  kept, edited\n"
+        f"would commit: entries 1 by user\n  {kept[-10:]}  user  note  kept, edited\n"
         "would leave, as no entry keeps a copy: 1 line removed from notes.jsonl\n"
         f"  removed  {lost[-10:]}  user  note  lost\n")
     assert run("commit", "--all", "--dry-run", store_dir=tmp_path) == 0
     assert capsys.readouterr().out == (
-        "would commit: entries user 1; 1 line removed from notes.jsonl\n"
+        "would commit: entries 1 by user; 1 line removed from notes.jsonl\n"
         f"  {kept[-10:]}  user  note  kept, edited\n  removed  {lost[-10:]}  user  note  lost\n")
     assert run("commit", store_dir=tmp_path) == 0
     out = capsys.readouterr().out
-    assert out.startswith("committed: entries user 1\n"), out
+    assert out.startswith("committed: entries 1 by user\n"), out
     assert re.search(r"left uncommitted, as no entry keeps a copy: 1 line removed from "
                      rf"notes\.jsonl: {lost[-10:]}; symbion --dir \S+ commit --all takes the "
                      r"removal\n", out), out
@@ -7330,9 +7619,9 @@ def test_commit_names_arcs_jsonl_as_its_dry_run_does(tmp_path, capsys, monkeypat
     run("arc", "create", "--name", "a", "--scope", "item", store_dir=tmp_path)
     capsys.readouterr()
     assert run("commit", "--dry-run", store_dir=tmp_path) == 0
-    assert capsys.readouterr().out == "would commit: arc changes user 1; 1 file\n  arcs.jsonl\n"
+    assert capsys.readouterr().out == "would commit: arc changes 1 by user; 1 file\n  arcs.jsonl\n"
     assert run("commit", store_dir=tmp_path) == 0
-    assert capsys.readouterr().out.startswith("committed: arc changes user 1; 1 file: arcs.jsonl\n")
+    assert capsys.readouterr().out.startswith("committed: arc changes 1 by user; 1 file: arcs.jsonl\n")
 
 def test_commit_dry_run_lists_what_commit_would_take_and_takes_nothing(tmp_path, capsys, monkeypatch):
     """A careful commit read `git diff` by hand first, since `commit` took
@@ -7356,7 +7645,7 @@ def test_commit_dry_run_lists_what_commit_would_take_and_takes_nothing(tmp_path,
     capsys.readouterr()
     assert run("commit", "--dry-run", store_dir=tmp_path) == 0
     assert capsys.readouterr().out == (
-        "would commit: entries ada 1, codex 1; 1 file\n"
+        "would commit: entries 1 by ada, 1 by codex; 1 file\n"
         f"  {ada[-10:]}  ada  bug  Login fails. detail\n"
         f"  {codex[-10:]}  codex  note  x\n"
         "  tools/measure.py\n")
@@ -7377,13 +7666,13 @@ def test_a_write_ends_naming_whose_rows_commit_would_take(tmp_path, capsys, monk
     pending = re.compile(r"note: (.*) not committed \((.*)\): symbion --dir \S+ commit\n\Z")
     run("add", "--kind", "bug", "--type", "project", "--body", "b", "--author", "ada",
         store_dir=tmp_path)
-    assert pending.search(capsys.readouterr().err).groups() == ("1 entry", "ada 1")
+    assert pending.search(capsys.readouterr().err).groups() == ("1 entry", "1 by ada")
     nid = store.load(tmp_path)[0].id
     run("supersede", nid, "--body", "c", "--author", "codex", store_dir=tmp_path)
-    assert pending.search(capsys.readouterr().err).groups() == ("1 entry", "ada 1, codex 1")
+    assert pending.search(capsys.readouterr().err).groups() == ("1 entry", "1 by ada, 1 by codex")
     _commit(tmp_path, capsys)
     run("resolve", nid, "--author", "ada", store_dir=tmp_path)
-    assert pending.search(capsys.readouterr().err).groups() == ("1 entry", "ada 1")
+    assert pending.search(capsys.readouterr().err).groups() == ("1 entry", "1 by ada")
 
 
 def test_every_write_says_what_commit_would_take_arc_writes_too(tmp_path, capsys, monkeypatch):
@@ -7392,7 +7681,7 @@ def test_every_write_says_what_commit_would_take_arc_writes_too(tmp_path, capsys
     and `rename`, ends as `add` does."""
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
     arcs_only = re.compile(r"note: arcs\.jsonl not committed: symbion --dir \S+ commit\n\Z")
-    rows = re.compile(r"note: 1 entry not committed \(user 1\): symbion --dir \S+ commit\n\Z")
+    rows = re.compile(r"note: 1 entry not committed \(1 by user\): symbion --dir \S+ commit\n\Z")
     run("arc", "create", "--name", "a", "--scope", "item", store_dir=tmp_path)
     out, err = capsys.readouterr()
     aid = out.strip()
@@ -7430,14 +7719,14 @@ def test_an_entry_edited_twice_before_a_commit_counts_once(tmp_path, capsys):
     run("supersede", nid, "--append", "--body", "one", store_dir=tmp_path)
     capsys.readouterr()
     run("supersede", nid, "--append", "--body", "two", store_dir=tmp_path)
-    assert "note: 1 entry not committed (user 1)" in capsys.readouterr().err
+    assert "note: 1 entry not committed (1 by user)" in capsys.readouterr().err
     assert len(store.pending_rows(tmp_path)) == 2, "the kept version is pending too"
     assert gitref.uncommitted(tmp_path) == (1, False)
     assert run("commit", "--dry-run", store_dir=tmp_path) == 0
     out = capsys.readouterr().out
-    assert re.fullmatch(r"would commit: entries user 1\n  \S+  user  note  lead one two\n", out), out
+    assert re.fullmatch(r"would commit: entries 1 by user\n  \S+  user  note  lead one two\n", out), out
     assert run("commit", store_dir=tmp_path) == 0
-    assert capsys.readouterr().out.startswith("committed: entries user 1\n")
+    assert capsys.readouterr().out.startswith("committed: entries 1 by user\n")
 
 
 def test_a_revision_names_the_base_its_commit_takes(tmp_path, capsys, monkeypatch):
@@ -7457,7 +7746,7 @@ def test_a_revision_names_the_base_its_commit_takes(tmp_path, capsys, monkeypatc
     assert "1 entry not committed" in err and "it leaves" not in err, err
     assert run("commit", "--dry-run", store_dir=tmp_path) == 0
     out = capsys.readouterr().out
-    assert out.startswith("would commit: entries user 1\n") and "would leave" not in out, out
+    assert out.startswith("would commit: entries 1 by user\n") and "would leave" not in out, out
 
 
 def test_commit_takes_this_sessions_rows_and_names_the_ones_it_leaves(
@@ -7475,20 +7764,20 @@ def test_commit_takes_this_sessions_rows_and_names_the_ones_it_leaves(
         store_dir=tmp_path)
     run("add", "--kind", "idea", "--type", "project", "--body", "as ada", "--author", "ada",
         store_dir=tmp_path)
-    assert re.search(r"note: 2 entries not committed \(ada 1, claude 1\): symbion --dir \S+ "
-                     r"commit; it leaves 1 entry of other sessions \(claude 1\), the newest "
+    assert re.search(r"note: 2 entries not committed \(1 by ada, 1 by claude\): symbion --dir \S+ "
+                     r"commit; it leaves 1 entry of other sessions \(1 by claude\), the newest "
                      r"written just now\n",
                      capsys.readouterr().err)
     (tmp_path / "plan.md").write_text("plan\n")
     assert run("commit", "--dry-run", store_dir=tmp_path) == 0
     out = capsys.readouterr().out
-    assert out.startswith("would commit: entries ada 1, claude 1; 1 file\n"), out
-    assert re.search(r"would leave, other sessions': entries claude 1\n  \S+  claude  note  theirs\n\Z",
+    assert out.startswith("would commit: entries 1 by ada, 1 by claude; 1 file\n"), out
+    assert re.search(r"would leave, other sessions': entries 1 by claude\n  \S+  claude  note  theirs\n\Z",
                      out), out
     assert run("commit", store_dir=tmp_path) == 0
     out = capsys.readouterr().out
-    assert "committed: entries ada 1, claude 1; 1 file: plan.md\n" in out, out
-    assert re.search(r"left pending, other sessions': entries claude 1, the newest written just now: "
+    assert "committed: entries 1 by ada, 1 by claude; 1 file: plan.md\n" in out, out
+    assert re.search(r"left pending, other sessions': entries 1 by claude, the newest written just now: "
                      r"symbion --dir \S+ commit --all takes them\n", out), out
     assert [r["body"] for r in store.pending_rows(tmp_path)] == ["theirs"]
     # `symbion commit`, named beside rows that are all another session's,
@@ -7582,7 +7871,7 @@ def test_rows_two_sessionless_authors_wrote_wait_on_no_session(tmp_path, capsys,
     assert "commit --all now, as no agent session wrote them)" in out, out
     run("commit", store_dir=tmp_path)
     out = capsys.readouterr().out
-    assert re.search(r"left pending, other writers': entries ada 1, bob 1, the newest written "
+    assert re.search(r"left pending, other writers': entries 1 by ada, 1 by bob, the newest written "
                      r"just now: " + now, out), out
     assert run("commit", "--all", store_dir=tmp_path) == 0
     assert store.pending_rows(tmp_path) == []
@@ -7591,7 +7880,7 @@ def test_rows_two_sessionless_authors_wrote_wait_on_no_session(tmp_path, capsys,
 def test_a_write_names_the_flag_for_entries_no_session_wrote_beside_its_own(
         tmp_path, capsys, monkeypatch):
     """A session's write beside a sessionless `human` entry read `it leaves 1
-    entry of other sessions (human 1)`: no session wrote it, and the note gave
+    entry of other sessions (1 by human)`: no session wrote it, and the note gave
     no command, where the post-commit line names `--author human`."""
     run("add", "note", "--target", "project", "--body", "theirs", "--author", "human",
         store_dir=tmp_path)
@@ -7601,7 +7890,7 @@ def test_a_write_names_the_flag_for_entries_no_session_wrote_beside_its_own(
     err = capsys.readouterr().err
     assert "of other sessions" not in err, err
     assert re.search(r"commit; symbion --dir \S+ commit --author human also takes 1 entry no "
-                     r"agent session wrote \(human 1\)\n", err), err
+                     r"agent session wrote \(1 by human\)\n", err), err
     run("commit", "--author", "human", store_dir=tmp_path)
     assert store.pending_rows(tmp_path) == []
 
@@ -7619,7 +7908,7 @@ def test_every_line_that_names_other_sessions_entries_says_how_old_the_newest_is
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
     capsys.readouterr()
     run("add", "note", "--target", "project", "--body", "mine", store_dir=tmp_path)
-    assert re.search(r"it leaves 1 entry of other sessions \(user 1\), the newest written 2h "
+    assert re.search(r"it leaves 1 entry of other sessions \(1 by user\), the newest written 2h "
                      r"ago\n", capsys.readouterr().err)
     run("commit", store_dir=tmp_path)
     assert ", the newest written 2h ago: " in capsys.readouterr().out
@@ -7627,7 +7916,7 @@ def test_every_line_that_names_other_sessions_entries_says_how_old_the_newest_is
     assert re.search(r"commit --all once their session has ended, the newest written 2h ago\)\n",
                      capsys.readouterr().out)
     run("arc", "create", "--name", "a", store_dir=tmp_path)
-    assert re.search(r"\(user 1\), the newest written 2h ago, none of them yours: ",
+    assert re.search(r"\(1 by user\), the newest written 2h ago, none of them yours: ",
                      capsys.readouterr().err)
 
 
@@ -7660,11 +7949,11 @@ def test_a_commit_names_each_arc_change_by_its_writer(tmp_path, capsys, monkeypa
                             for ln in path.read_text().splitlines(keepends=True)))
     capsys.readouterr()
     assert run("commit", "--dry-run", store_dir=tmp_path) == 0
-    said = "arc changes ada 1, bo 1, human 1, unknown 1, user 1"
-    assert capsys.readouterr().out.startswith(f"would commit: entries user 1; {said}; 1 file\n")
+    said = "arc changes 1 by ada, 1 by bo, 1 by human, 1 by unknown, 1 by user"
+    assert capsys.readouterr().out.startswith(f"would commit: entries 1 by user; {said}; 1 file\n")
     assert run("commit", store_dir=tmp_path) == 0
     assert capsys.readouterr().out.startswith(
-        f"committed: entries user 1; {said}; 1 file: arcs.jsonl\n")
+        f"committed: entries 1 by user; {said}; 1 file: arcs.jsonl\n")
     msg = subprocess.run(["git", "-C", str(tmp_path), "log", "-1", "--format=%B"],
                          capture_output=True, text=True).stdout
     assert msg.strip() == ("update entries\n\nRows: user 1\n"
@@ -7674,18 +7963,18 @@ def test_a_commit_names_each_arc_change_by_its_writer(tmp_path, capsys, monkeypa
         assert run("arc", *verb, "--author", "cy", store_dir=tmp_path) == 0
         capsys.readouterr()
         assert run("commit", "--dry-run", store_dir=tmp_path) == 0
-        assert "arc changes cy 1;" in capsys.readouterr().out, verb
+        assert "arc changes 1 by cy;" in capsys.readouterr().out, verb
         _commit(tmp_path, capsys)
     # The same mover moving the same box again, in the second of its last move.
     assert run("arc", "move", b, "--phase", "soon", "--author", "human", store_dir=tmp_path) == 0
     capsys.readouterr()
     assert run("commit", "--dry-run", store_dir=tmp_path) == 0
-    assert "arc changes human 1;" in capsys.readouterr().out
+    assert "arc changes 1 by human;" in capsys.readouterr().out
     _commit(tmp_path, capsys)
     run("add", "note", "--target", "project", "--body", "another row", store_dir=tmp_path)
     capsys.readouterr()
     run("commit", store_dir=tmp_path)
-    assert capsys.readouterr().out.startswith("committed: entries user 1\n"), "no arc change"
+    assert capsys.readouterr().out.startswith("committed: entries 1 by user\n"), "no arc change"
 
 
 def test_a_commit_from_another_projects_tree_leaves_the_stores_files(tmp_path, capsys, monkeypatch):
@@ -7708,14 +7997,14 @@ def test_a_commit_from_another_projects_tree_leaves_the_stores_files(tmp_path, c
     nid = capsys.readouterr().out.strip()
     assert run("commit", "--dry-run", store_dir=s) == 0     # the cwd: another project
     assert capsys.readouterr().out == (
-        "would commit: entries user 1; 1 file\n"
+        "would commit: entries 1 by user; 1 file\n"
         f"  {nid[-10:]}  user  note  from afar\n"
         "  docs/mine.md\n"
         "would leave, as the store is another project's: 1 file\n"
         "  tools/lint.sh\n")
     assert run("commit", store_dir=s) == 0
     out = capsys.readouterr().out
-    assert "committed: entries user 1; 1 file: docs/mine.md\n" in out, out
+    assert "committed: entries 1 by user; 1 file: docs/mine.md\n" in out, out
     assert re.search(r"left uncommitted, as the store is another project's: 1 file: "
                      r"tools/lint\.sh; symbion --dir \S+ commit --all takes them\n", out), out
     for cwd in (s, proj):                               # standing in the store, or its project
@@ -7747,7 +8036,7 @@ def test_a_commit_that_leaves_the_stores_files_leaves_a_staged_one(tmp_path, cap
     capsys.readouterr()
     assert run("commit", store_dir=s) == 0              # the cwd: another project
     out = capsys.readouterr().out
-    assert "committed: entries user 1; 1 file: docs/mine.md\n" in out, out
+    assert "committed: entries 1 by user; 1 file: docs/mine.md\n" in out, out
     assert "left uncommitted, as the store is another project's: 1 file: docs/theirs.md;" in out, out
     took = subprocess.run(["git", "-C", str(s), "show", "--name-only", "--format=", "HEAD"],
                           capture_output=True, text=True).stdout.split()
@@ -7785,12 +8074,12 @@ def test_a_commit_from_another_projects_tree_takes_its_sessions_edit_to_its_doc(
     capsys.readouterr()
     assert run("commit", "--dry-run", store_dir=s) == 0
     out = capsys.readouterr().out
-    assert out.startswith("would commit: entries user 1; 1 file\n"), out
+    assert out.startswith("would commit: entries 1 by user; 1 file\n"), out
     assert "\n  docs/mine.md\nwould leave, as the store is another project's: 1 file\n" \
            "  docs/theirs.md\n" in out, out
     assert run("commit", store_dir=s) == 0
     out = capsys.readouterr().out
-    assert "committed: entries user 1; 1 file: docs/mine.md\n" in out, out
+    assert "committed: entries 1 by user; 1 file: docs/mine.md\n" in out, out
     assert "left uncommitted, as the store is another project's: 1 file: docs/theirs.md;" in out, out
     head = lambda name: subprocess.run(["git", "-C", str(s), "show", f"HEAD:docs/{name}"],
                                        capture_output=True, text=True).stdout
@@ -7799,7 +8088,7 @@ def test_a_commit_from_another_projects_tree_takes_its_sessions_edit_to_its_doc(
     assert run("supersede", nid, "--append", "--body", "v3", store_dir=s) == 0   # the newest
     capsys.readouterr()
     assert run("commit", store_dir=s) == 0
-    assert "committed: entries user 1; 1 file: docs/mine.md\n" in capsys.readouterr().out
+    assert "committed: entries 1 by user; 1 file: docs/mine.md\n" in capsys.readouterr().out
     assert (head("mine.md"), head("theirs.md")) == ("v3\n", "v1\n")
 
 
@@ -8996,6 +9285,10 @@ def test_the_unmerged_fix_note_judges_a_rows_newest_commit_after_a_fault(repo, t
     cites = _add(tmp_path, capsys, "bug", "--target", "item:cards", "--ref",
                  f"commit:{broke}", "--body", "cards render twice")
     run("resolve", cites, "--ref", "commit:HEAD", store_dir=tmp_path)
+    capsys.readouterr()
+    judged = _add(tmp_path, capsys, "prediction", "--target", "item:cards", "--checked",
+                  "a render count", "--body", "cards render once on fix")
+    run("resolve", judged, "--result", "once", "--ref", "commit:HEAD", store_dir=tmp_path)
     git("switch", "-q", "main")
     capsys.readouterr()
     assert run("add", "decision", "--target", "item:cards", "--body",
@@ -9006,6 +9299,7 @@ def test_the_unmerged_fix_note_judges_a_rows_newest_commit_after_a_fault(repo, t
     err = capsys.readouterr().err
     assert (f"note: {cites} on item:cards was resolved at {fix[:7]}, which fix holds") in err, err
     assert f"note: {other_way} on" not in err, err
+    assert f"note: {judged} on" not in err, err    # a pre-registration's commit is no fix
 
 
 def test_list_due_by_takes_rows_due_through_that_day(repo, tmp_path, capsys):
@@ -9276,7 +9570,10 @@ def test_a_serve_on_the_store_links_ids_at_a_terminal_and_summary_names_it(tmp_p
     nid = _add(store_dir, capsys, "task", "--target", "project", "--body", "b")
     url, page = "http://127.0.0.1:1111", f"http://127.0.0.1:1111/notes?id={nid}"
     # An imperative: as a URL alone, a briefing agent never linked a row.
-    line = f"  symbion serve: {url}; when you point the user at an entry, link it: {url}/notes?id=<id>"
+    # The tail, said: an agent spliced a full id from a tail and another
+    # entry's date, and the link read "no entry" (2026-11-24).
+    line = (f"  symbion serve: {url}; when you point the user at an entry, link it: "
+            f"{url}/notes?id=<id, or its 10-character tail>")
 
     assert run("summary", store_dir=store_dir) == 0               # no serve yet
     assert "symbion serve" not in capsys.readouterr().out
@@ -9405,7 +9702,7 @@ def test_commit_wrap_marks_the_commit_in_the_trailer_block(tmp_path, capsys, mon
     capsys.readouterr()
     assert run("commit", "--wrap", "-m", "the gist\n\nthe day, in a paragraph",
                store_dir=tmp_path) == 0
-    assert "committed: entries ada 1" in capsys.readouterr().out
+    assert "committed: entries 1 by ada" in capsys.readouterr().out
     msg = subprocess.run(["git", "-C", str(tmp_path), "log", "-1", "--format=%B"],
                          capture_output=True, text=True).stdout
     assert msg.strip() == "the gist\n\nthe day, in a paragraph\n\nRows: ada 1\nWrap: ada", msg
@@ -9555,11 +9852,13 @@ def test_a_doc_miss_names_the_repo_file_it_matches(repo, tmp_path, capsys):
         capsys.readouterr().err
 
 
-def test_a_body_rewrite_that_drops_added_below_text_says_so(tmp_path, capsys):
+def test_a_body_rewrite_that_drops_added_below_text_refuses_unless_told(tmp_path, capsys):
     """`supersede --body`, meant to correct one sentence, replaced a resolved
     row's report and the resolution added below it, at exit 0 (dogfood,
-    2026-10-15). A rewrite that loses an added-below section, as `show`
-    marks them, names the loss; one that keeps it with an edit says nothing."""
+    2026-10-15), and an agent recast questions the same way, told only
+    after the write (2026-12-02). A rewrite that loses an added-below
+    section, as `show` marks them, refuses and writes nothing; --drop-added
+    writes it and names the loss; one that keeps it with an edit says nothing."""
     nid = _add(tmp_path, capsys, "bug", "--target", "project", "--author", "ada",
                "--body", "The parser drops the last line of every file it reads.")
     _commit(tmp_path, capsys)
@@ -9572,12 +9871,21 @@ def test_a_body_rewrite_that_drops_added_below_text_says_so(tmp_path, capsys):
                "Fixed in the reader: the loop now flushes its buffer at end of file.",
                store_dir=tmp_path) == 0
     assert "added-below" not in capsys.readouterr().err
+    before = (tmp_path / "notes.jsonl").read_text()
     assert run("supersede", nid, "--author", "bob", "--body",
+               "The parser drops the final line of every file it reads.",
+               store_dir=tmp_path) == 1
+    err = capsys.readouterr().err
+    assert (f"error: --body replaces the whole text of {nid[-10:]}, and this one drops 1 section "
+            f"added below it (`show` marks each); nothing was written. --append adds below "
+            f"and keeps them") in err, err
+    assert (tmp_path / "notes.jsonl").read_text() == before
+    assert run("supersede", nid, "--author", "bob", "--drop-added", "--body",
                "The parser drops the final line of every file it reads.",
                store_dir=tmp_path) == 0
     err = capsys.readouterr().err
-    assert ("note: --body replaced the whole text, dropping 1 added-below section; "
-            "--append adds below and keeps them") in err, err
+    assert ("note: --body replaced the whole text, dropping 1 added-below section, as "
+            "--drop-added allowed") in err, err
 
 
 def test_a_rewrite_that_also_adds_below_says_it_edited_the_text_above(tmp_path, capsys):

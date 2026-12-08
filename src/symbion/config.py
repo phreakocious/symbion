@@ -309,26 +309,39 @@ def _claims(cand: Path, store: Path) -> Path | None:
     return root
 
 
-def uncomment_hint(store, name: str) -> str | None:
-    """The commented `name =` lines that would declare catalog type `name`,
-    or None. The starter toml shipped its catalogs commented out until
-    2026-11-04 (`file` is on since), and "catalog types are declared in ...
-    under [catalogs]" left the user of such a store to find the line and the
-    [renames] pair (2026-10-09)."""
+def catalog_hint(store, name: str) -> str | None:
+    """How to declare catalog type `name`: its commented `name =` lines, or
+    for `file`, the two lines to add; else None. The starter toml shipped its
+    catalogs commented out until 2026-11-04 (`file` is on since), and
+    "catalog types are declared in ... under [catalogs]" left the user of such
+    a store to find the line and the [renames] pair (2026-10-09). A toml
+    written by hand has no `file` line at all (2026-12-06). A store over
+    several repos has a type per repo instead, which the refusal lists. None
+    for a type already declared: what refused it was no missing line."""
     p = Path(store) / CONFIG_FILE
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return None
-    section, found = None, []
+        lines = []                  # no toml: every type but `file` has nothing to say
+    section, found, repos, declared = None, [], False, False
     for n, line in enumerate(lines, 1):
         head = re.match(r"\s*\[([^\]]+)\]", line)
         if head:
             section = head[1].strip()
+            repos = repos or section == "repos"
         elif section in ("catalogs", "renames") and re.match(
                 rf"\s*#\s*{re.escape(name)}\s*=", line):
             found.append(f"line {n} under [{section}]")
-    return f"uncomment `{name} =` in {p}: {', '.join(found)}" if found else None
+        elif section == "catalogs" and re.match(rf"\s*{re.escape(name)}\s*=", line):
+            declared = True
+    if declared:
+        return None
+    if found:
+        return f"uncomment `{name} =` in {p}: {', '.join(found)}"
+    if name == "file" and not repos:
+        return (f"for notes on files, add `file = \"{FILE_CATALOG}\"` under [catalogs] "
+                f"in {p}, and `file = \"git\"` under [renames]")
+    return None
 
 
 def load(store, project_root: Path, work_root: Path | None = None) -> Config:

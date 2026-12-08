@@ -338,8 +338,7 @@ def canon_name(cfg, target_type, name, stored=()):
         if sha is None:
             # A typo stored silently, where `context --commit` says so (2026-10-09).
             where = "in any listed repo" if getattr(cfg, "repos", None) else "here"
-            print(f"note: git does not know commit {name!r} {where}; taken as typed",
-                  file=sys.stderr)
+            catalog.warn(f"git does not know commit {name!r} {where}; taken as typed")
             return name
         return sha
     if target_type in catalog.NON_CANONICAL_TYPES:
@@ -408,9 +407,9 @@ def file_target(cfg, name, extra=None, say: bool = True, cache=None,
     as a read's: `list` said `a new file` of a name it only looked up."""
     q = catalog.nfc(name)
 
-    def note(s):
+    def note(s, warn=False):            # warn: the name may be a typo (catalog.warn)
         if say:
-            print(f"note: {s}", file=sys.stderr)
+            catalog.warn(s) if warn else print(f"note: {s}", file=sys.stderr)
     here, extra, cache = cfg.here, extra or {}, {} if cache is None else cache
 
     def pool(r):
@@ -430,7 +429,7 @@ def file_target(cfg, name, extra=None, say: bool = True, cache=None,
         # A directory took a file's name with no word of it (the repos review).
         note(f"file:{q} is {typ}:{rel}" + ("" if p.is_file() else ", a directory"
                                            if p.is_dir() else ", which does not exist"
-                                           + ("" if reading else " yet")))
+                                           + ("" if reading else " yet")), warn=not p.is_file())
         return typ, rel
     joined = q
     if here:
@@ -460,7 +459,8 @@ def file_target(cfg, name, extra=None, say: bool = True, cache=None,
     if here:
         closed(here, joined, "matches nothing in any repo")
         note(f"file:{q} matches nothing in any repo; " + (f"read as {here}:{joined}" if reading
-                                                          else f"taken as {here}:{joined}, a new file"))
+                                                          else f"taken as {here}:{joined}, a new file"),
+             warn=True)
         return here, joined
     raise catalog.CatalogError(f"file:{q} matches nothing in any repo; give its path, "
                                f"or write REPO:{q} ({', '.join(cfg.repos)})")
@@ -1419,7 +1419,7 @@ def committed(store_dir) -> str:
     rows, _, arcs = _git(store_dir, "log", "-1", "--no-show-signature",
                          "--format=%(trailers:key=Rows,valueonly)%x00"
                          "%(trailers:key=Arcs,valueonly)", errors="replace").stdout.partition("\0")
-    rows, arcs = rows.strip(), arcs.strip()
+    rows, arcs = store.by_author(rows.strip()), store.by_author(arcs.strip())
     paths = [p for p in _git(store_dir, "show", "-z", "--name-only", "--format=", "HEAD")
              .stdout.split("\0") if p.strip()]
     if not paths:                                 # a wrap with nothing pending

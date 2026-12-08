@@ -786,9 +786,17 @@ def _lock(store, undoable: bool = True, until: float | None = None, gated: bool 
         os.close(fd)
 
 
+# Waits between tries of a replace Windows refused: 0.88 s in all.
+_REPLACE_WAITS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.5, None)
+
+
 def _replace_atomically(path: Path, body: str | bytes) -> None:
     """Write via temp + fsync + rename, so a crash leaves the old file whole.
-    Bytes are written as given: a pull puts a file back byte for byte."""
+    Bytes are written as given: a pull puts a file back byte for byte.
+    Windows refuses the rename while another thread or process holds the
+    file open, as the GUI's poll does for a moment: arc writes failed so
+    under a polling serve (2026-12-08). It is tried again, briefly; a
+    refusal that outlasts the waits is raised."""
     tmp = path.with_name(f".tmp.{os.getpid()}.{path.name}")
     try:
         # LF on every platform: Windows text mode writes CRLF, and a store
@@ -799,7 +807,14 @@ def _replace_atomically(path: Path, body: str | bytes) -> None:
             os.fsync(f.fileno())
         if path.exists():
             shutil.copymode(path, tmp)      # a 0600 settings file stays 0600
-        os.replace(tmp, path)
+        for wait in _REPLACE_WAITS:
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if wait is None:
+                    raise
+                sleep(wait)
     finally:
         if tmp.exists():
             tmp.unlink()
@@ -1341,7 +1356,7 @@ def _supersede_unlocked(store, notes, old_id: str, author: str | None = None,
                         kinds=None, append_body: str | None = None, add_refs=None,
                         rm_refs=None, prepend_body: str | None = None, replace_body=None,
                         add_measurements=None, rm_measurements=None, *, side, pending=None,
-                        options_seen=None, **fields) -> Note:
+                        options_seen=None, drop_added=False, **fields) -> Note:
     """The guts of `supersede`, assuming the caller already holds `_lock` and
     passes in a `notes` list loaded under that same lock. Extracted so a
     multi-row aggregate (`rename_target`, `apply_reconciliation`) can hold
@@ -1381,8 +1396,14 @@ def _supersede_unlocked(store, notes, old_id: str, author: str | None = None,
 
     `options_seen`, given, makes an `options` in **fields apply only while
     the TIP's options are still those: an answer that passed over a
-    question's options drops them, never ones its asker set since."""
-    sources = [s for s in (append_body, prepend_body, replace_body) if s is not None]
+    question's options drops them, never ones its asker set since.
+
+    A whole new `body` that would drop a section added below the TIP's
+    text refuses unless `drop_added`: an agent recast questions with --body
+    and lost the notes appended to them, told only after the write
+    (dogfood, 2026-12-02). Counted under the lock, so a section another
+    writer added since the caller read the row counts too."""
+    sources =[s for s in (append_body, prepend_body, replace_body) if s is not None]
     if len(sources) > 1 or (sources and "body" in fields):
         raise ValueError("body, append_body, prepend_body and replace_body are sources "
                          "for one field")
@@ -1514,12 +1535,28 @@ def _supersede_unlocked(store, notes, old_id: str, author: str | None = None,
     if side is not None:                    # the edit is the editor's
         base["side"] = side
     note = note_from_dict(base, kinds=kinds)
+    if "body" in fields and not drop_added:
+        _refuse_dropped_sections(notes, old, kept, note)
     if pending is None:
         _rewrite_notes_unlocked(store, [(note, kept.id)])
     else:
         pending.append((note, kept.id))
     notes[notes.index(old)] = kept      # a sweep reads this list for its next row
     return note
+
+
+def _refuse_dropped_sections(notes, old: Note, kept: Note, note: Note) -> None:
+    """The count `show` marks, before the write and as it would read after
+    it: the head keeps the id and its old version moves to `kept`."""
+    from . import summary as summ          # summary imports this module
+    before = {n.id: n for n in notes}
+    lost = summ._amendments(before, old) - \
+        summ._amendments({**before, kept.id: kept, note.id: note}, note)
+    if lost > 0:
+        raise ValueError(f"--body replaces the whole text of {old.id[-10:]}, and this one drops "
+                         f"{summ._count(lost, 'section')} added below it (`show` marks each); "
+                         f"nothing was written. --append adds below and keeps them, "
+                         f"--replace OLD NEW swaps one span, and --drop-added writes this body anyway")
 
 
 def _replaced(old: Note, pairs) -> str:
@@ -1550,7 +1587,8 @@ def _replaced(old: Note, pairs) -> str:
 def supersede(store, old_id: str, author: str | None = None, canonicalize=None,
               append_body: str | None = None, add_refs=None, rm_refs=None,
               prepend_body: str | None = None, add_measurements=None, target_types=None,
-              replace_body=None, rm_measurements=None, options_seen=None, **fields) -> Note:
+              replace_body=None, rm_measurements=None, options_seen=None, drop_added=False,
+              **fields) -> Note:
     """Append a correction superseding old_id -- the single-row public entry
     point. One outer `_lock` spans load -> fast-forward -> mint -> write; see
     `_supersede_unlocked` for what happens inside it.
@@ -1597,7 +1635,7 @@ def supersede(store, old_id: str, author: str | None = None, canonicalize=None,
                                    prepend_body=prepend_body, replace_body=replace_body,
                                    add_measurements=add_measurements,
                                    rm_measurements=rm_measurements, options_seen=options_seen,
-                                   **fields)
+                                   drop_added=drop_added, **fields)
 
 
 def _committed_floor(store, notes, tip: Note) -> str:
@@ -2175,6 +2213,15 @@ def rows_by_author(rows) -> str:
     by = Counter(a for a, _ in {(r.get("author") or "?", entry(r.get("id")) or id(r))
                                 for r in rows})
     return ", ".join(f"{a} {n}" for a, n in sorted(by.items()))
+
+
+def by_author(counts: str) -> str:
+    """`ada 2, Dana 1`, a trailer's form, as a line says it: `2 by ada, 1 by
+    Dana`. In a note, "(Dana 1)" read as a code to agents that were not Dana
+    (a skill trial, 2026-12-08)."""
+    return ", ".join(f"{n} by {a}" if a and n.isdigit() else part
+                     for part in counts.split(", ") if part
+                     for a, _, n in [part.rpartition(" ")])
 
 
 def arcs_by_writer(store, staged: bool = False) -> str:

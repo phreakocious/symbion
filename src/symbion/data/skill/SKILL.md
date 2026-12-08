@@ -112,11 +112,11 @@ something this file does not explain.
 You write as your harness's name (`claude`, `codex`), as every session of it
 does, so another session's entries count as yours. `$SYMBION_AUTHOR` overrides
 that, and `--author NAME` sets it for one write. Every other author is someone
-else: the user (as their `git config user.name`), other agents, a subagent you
-name. The session-start summary sets someone else's entries apart, and leaves
-your parked entries out until they come due.
+else: the user (`@user`, the store's `git config user.name`), other agents, a
+subagent you name. The session-start summary sets someone else's entries apart,
+and leaves your parked entries out until they come due.
 
-An entry in the user's words is theirs: `--author "$(git config user.name)"`.
+An entry in the user's words is theirs: `--author @user`.
 symbion stamps who ran each write: an entry an agent wrote under another name
 reads `NAME via claude`. One you write is yours, even with their results in it. A subagent, or another
 model you hand work to, writes under its own name (`--author sonnet-review`).

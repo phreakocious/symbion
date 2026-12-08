@@ -263,6 +263,15 @@ body { --sb-main-w: 920px; }
 /* the composer's dialog, and the list `?` opens */
 .sb-new-card { width: min(680px, 94vw); max-width: none !important; }
 .sb-new-card .sb-composer { border: 0; padding: 0; }
+/* A dialog its expand button grew to the window (notes.grow_button): the
+   body takes most of the height, an edit's append field some of it.
+   Quasar's maximized width is in its unimportant layer, under any width
+   here; `textarea` outranks the composer's own min-height. */
+.sb-new-card.sb-big { width: 100%; }
+.sb-big .sb-grow textarea.q-field__native { min-height: 55vh; }
+.sb-big .sb-grow-some textarea.q-field__native { min-height: 15vh; }
+/* the composer has fewer rows below its body than an edit */
+.sb-new-card.sb-big .sb-grow textarea.q-field__native { min-height: 70vh; }
 /* A file dragged over a page: what a drop does (chrome._DROP_JS). */
 body[data-sb-drop]::after { content: attr(data-sb-drop); position: fixed; inset: 12px;
   z-index: 9000; pointer-events: none; display: flex; align-items: center;

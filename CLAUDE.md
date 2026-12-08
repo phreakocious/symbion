@@ -16,6 +16,7 @@ an item, an arc or the project, kept in a sibling git repo of JSONL.
   fail. In a checkout that is your installed symbion, break a copy: copy `src`, `tests`
   and `pyproject.toml` to a scratch dir and patch there. `tests/conftest.py` puts that
   copy's `src/` first.
+- A commit that adds to a test's exemption list names the addition in its message.
 - A `# ponytail: <limit, upgrade path>` comment marks a deliberate simplification.
 - State the mechanism, not where you saw it: no names, paths or data from your other
   projects in code, tests, docs or commit messages. No count from any store, this one

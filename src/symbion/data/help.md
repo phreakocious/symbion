@@ -19,8 +19,9 @@ age is that version's. Where an agent wrote an entry under someone else's
 name, as when it relays your words, the author reads `NAME via claude`, NAME
 being yours.
 
-Every chip is a link. Click one to list every entry that shares it; click
-another on that list to narrow it. Click an entry's id to open it alone,
+Every chip is a link. Click one to list every entry that shares it,
+except a retired one (Special tags, below); click another on that list to
+narrow it. Click an entry's id to open it alone,
 with its earlier versions.
 
 Drop a file on any page to start an entry from it. A file of this project
@@ -138,9 +139,13 @@ Three tags mean something to symbion:
   at the start of every agent's session until it is resolved or unstarred.
 - `gotcha` marks a trap on a file. An agent is shown it the first time it
   touches that file in a session.
-- `retired` marks a record that no longer holds. symbion stops offering it
-  to agents as a current fact, gotcha warnings included. It stays in the
-  history.
+- `retired` marks a record or a check that no longer holds: an entry of a
+  kind that is never open. symbion stops offering it to agents as a current
+  fact, gotcha warnings included, and leaves it off the Summary and every
+  entry list, each of which says how many it left off and links them. The
+  `retired` tag filter lists it, and its id, pasted in the search too, finds
+  it. It stays in the history. On a kind that is open until resolved,
+  `retired` is how it ended, and hides nothing.
 
 ## Arcs
 

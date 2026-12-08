@@ -31,6 +31,17 @@ def nfc(s):
     return unicodedata.normalize("NFC", s) if isinstance(s, str) else s
 
 
+def warn(text: str) -> None:
+    """A note that the write stored or did other than what was typed. Where a
+    write's stderr holds it for the id's line (cli._IdsLast, in one stream),
+    it goes there, which `2>&1 | tail -1` keeps (2026-12-01); else it prints
+    as a note. Here because every module imports this one, and it imports none."""
+    if hold := getattr(sys.stderr, "hold", None):
+        hold(text)
+    else:
+        print(f"note: {text}", file=sys.stderr)
+
+
 def posix_sh() -> str | None:
     """The sh a configured command runs in on Windows: one on PATH, else the
     one Git for Windows installs beside its git: Git/bin/sh.exe, from
@@ -367,15 +378,14 @@ def match(cfg, target_type: str, query: str, candidates, earlier=()) -> str:
             raise CatalogError(f"{got!r} matches nothing in the {target_type} catalog, which is "
                                f"closed: it takes only the names it lists{where}{guess} "
                                f"([resolvers] {target_type} = \"closed\" in symbion.toml)")
-        print(f"note: {got!r} matches nothing in the {target_type} catalog; "
-              f"taken as typed{where}{guess}", file=sys.stderr)
+        warn(f"{got!r} matches nothing in the {target_type} catalog; taken as typed{where}{guess}")
     elif got != nfc(query):
         # A non-exact pick is never silent:
         # `--name foo` landing on src/foo_test.py must be visible to undo.
         how = "same name but for case" if got.casefold() == nfc(query).casefold() else "unique substring"
         src = ", from an earlier entry of this write" if got in earlier else \
             f" in the {target_type} catalog"
-        print(f"note: {query!r} resolved to {got!r} ({how}{src})", file=sys.stderr)
+        warn(f"{query!r} resolved to {got!r} ({how}{src})")
     return got
 
 

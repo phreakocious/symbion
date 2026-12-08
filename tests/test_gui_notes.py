@@ -1103,7 +1103,7 @@ async def _append_in_dialog(user: User, ctx, n, text: str, *, body: str | None =
     if meanwhile and asyncio.iscoroutine(r := meanwhile()):
         await r
     if keys:
-        user.find(marker="edit-append").trigger("keydown.meta.enter")
+        user.find(marker="edit-card").trigger("keydown.capture.meta.enter")
     else:
         user.find(marker="edit-save").click()
     return store.heads(store.load(ctx.store_dir))[0]
@@ -1152,6 +1152,27 @@ async def test_an_edit_keeps_what_others_wrote_while_the_dialog_was_open(user: U
     assert user.find(marker="edit-body").elements.pop().value == "rewritten by ada"
 
 
+async def test_the_edit_dialog_may_cut_a_section_added_below(user: User, repo, tmp_path):
+    """`--body` alone refuses to drop a section added below an entry's text
+    (2026-12-08); the dialog shows the person the whole text, so a section
+    they cut there is cut on purpose, and the save writes it."""
+    ctx = api.resolve(str(tmp_path))
+    n = api.add(ctx, {"kind": "note", "target": {"type": "project", "name": None},
+                      "body": "first"}, author="ada")
+    n = api.supersede(ctx, n.id, author="claude", append_body="the agent's addition")
+
+    @ui.page("/t")
+    def page():
+        render_note(ctx, n, lambda: None, author="ada")
+
+    await user.open("/t")
+    part(user, "note-edit").click()
+    await user.should_see(marker="edit-body")
+    user.find(marker="edit-body").elements.pop().set_value("first, and nothing after")
+    user.find(marker="edit-save").click()
+    assert store.chain_tip(store.load(tmp_path), n.id).body == "first, and nothing after"
+
+
 async def test_the_edit_dialog_adds_text_after_the_body(user: User, repo, tmp_path):
     """Most edits add to a row, and the body's end was a scroll away (the
     user, 2026-10-01). A #tag in the added text is a tag, as in the body.
@@ -1161,6 +1182,28 @@ async def test_the_edit_dialog_adds_text_after_the_body(user: User, repo, tmp_pa
                       "body": "first"}, author="ada")
     head = await _append_in_dialog(user, ctx, n, "more #ux", keys=True)
     assert (head.body, list(head.tags)) == ("first\n\nmore", ["ux"])
+
+
+async def test_the_edit_dialog_expands_to_the_window_and_back(user: User, repo, tmp_path):
+    """The user, 2026-12-01: the body and append fields were small for a long
+    entry. The expand button maximizes the dialog; pressed again, it shrinks."""
+    ctx = api.resolve(str(tmp_path))
+    n = api.add(ctx, {"kind": "task", "target": {"type": "project", "name": None},
+                      "body": "long"}, author="ada")
+
+    @ui.page("/t")
+    def page():
+        render_note(ctx, n, lambda: None, author="ada")
+
+    await user.open("/t")
+    part(user, "note-edit").click()
+    await user.should_see(marker="edit-card")
+    (dialog,) = user.find(marker="edit-dialog").elements
+    (card,) = user.find(marker="edit-card").elements
+    user.find(marker="dialog-grow").click()
+    assert "maximized" in dialog.props and "sb-big" in card.classes
+    user.find(marker="dialog-grow").click()
+    assert "maximized" not in dialog.props and "sb-big" not in card.classes
 
 
 async def test_an_edit_closed_unsaved_is_kept_until_a_save_or_a_discard(user: User, repo,

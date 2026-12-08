@@ -53,6 +53,9 @@ user chose to keep relaying, with a stamp (2026-11-20).
   a harness names its model; Claude Code names none to its shell.
 - Which name an agent gives the user's words: the CLI takes the project's git
   `user.name`, the GUI the store's. That decision is the user's, and separate.
+  *Decided 2026-12-08 (the user):* the store's, everywhere. `--author @user`
+  reads it, on any verb and in a `--from-json` row, and so does the CLI's
+  fallback for a write with no agent marker.
 - Which rows `commit` takes. It still follows the session record. A script's
   `commit --author NAME` is its own fix.
 - Back-filling rows written before this release.

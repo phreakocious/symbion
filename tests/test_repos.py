@@ -866,6 +866,37 @@ def test_a_dot_segment_at_a_repos_root_notes_where_it_landed(ws, sym):
     assert rc == 0 and "is net:main.tf" in err and "a new file" not in err, err
 
 
+def _pipe_has_no_id() -> bool:
+    import os
+    r, w = os.pipe()
+    try:
+        return not os.fstat(w).st_ino
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+@pytest.mark.skipif(_pipe_has_no_id(), reason="a pipe with no file id never reads as one stream")
+def test_a_new_file_in_one_stream_is_a_warning_on_the_id_line(ws):
+    """A typed file name no repo holds is taken as a new file: a typo's only
+    word, so in one stream it prints on the id's line, which `2>&1 | tail -1`
+    keeps (review, 2026-12-01). The name a repo holds is no warning."""
+    import sys
+
+    def write(name):
+        return subprocess.run([sys.executable, "-m", "symbion", "add", "note", "--target",
+                               f"file:{name}", "--body", name], cwd=ws / "tf-net",
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+    r = write("mian.tf")
+    *above, last = r.stdout.splitlines()
+    assert r.returncode == 0 and last.endswith(
+        "note: file:mian.tf matches nothing in any repo; taken as net:mian.tf, a new file"), r.stdout
+    assert not any("mian.tf" in ln for ln in above), r.stdout
+    r = write("main.tf")
+    assert r.returncode == 0 and "is net:main.tf" not in r.stdout.splitlines()[-1], r.stdout
+
+
 def test_a_read_of_a_missing_file_is_worded_as_a_read(ws, sym):
     for args in (("list", "--target", "file:nosuch.tf"),
                  ("context", "--target", "file:nosuch.tf")):

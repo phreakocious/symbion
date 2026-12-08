@@ -1224,10 +1224,16 @@ def render_note(ctx, n, refresh, *, author: str, show_target: bool = False,
             api.supersede(ctx, n.id, author=author, status="resolved")
             refresh()
 
+    sent = []
+
     def answer(text) -> None:
         # The answer goes below the question, as the person; its asker acts
         # on it and resolves it (the options design, 2026-10-16).
-        if not isinstance(text, str) or not (text := text.strip()):
+        # One a card: it takes answers until its write's reload redraws it, and
+        # two clicks before that each wrote the answer (2026-12-04; two trusted
+        # clicks in headless Chrome wrote it twice).
+        # shortcut: per card; the peek's card and the list's are two, upgrade to a check on the head if both get used
+        if sent or not isinstance(text, str) or not (text := text.strip()):
             return
         if demo_says("adds your answer below the question"):
             return
@@ -1237,6 +1243,7 @@ def render_note(ctx, n, refresh, *, author: str, show_target: bool = False,
         except ValueError as e:
             ui.notify(str(e), type="negative")
             return
+        sent.append(text)
         app.storage.tab.get(_ANSWERS, {}).pop(n.id, None)    # sent: not typed for its next turn
         refresh()
 
@@ -1629,13 +1636,17 @@ def edit_dialog(ctx, n, refresh, *, author: str, resolving: bool = False,
     are one, as its field takes them."""
     tab = app.storage.tab           # read here: the close handler runs in no page slot
     kept = (tab.get(_EDITS) or {}).get(n.id)
-    with ui.dialog().mark("edit-dialog") as dialog, ui.card().classes("bg-panel"):
+    with ui.dialog().mark("edit-dialog") as dialog, \
+            ui.card().classes("bg-panel").mark("edit-card") as card:
         # A label, as every dialog's head is, and the sentence under it: set
         # as one uppercase label it shouted (the design critique, 2026-11-07)
-        with ui.column().classes("gap-0"):
-            ui.label("resolve" if resolving else "edit").classes("sb-stat-label")
-            ui.label("The result is the verdict." if resolving else "Its earlier version is kept.") \
-                .classes("sb-subtitle").mark("edit-what")
+        with ui.row(wrap=False).classes("items-start w-full"):
+            with ui.column().classes("gap-0"):
+                ui.label("resolve" if resolving else "edit").classes("sb-stat-label")
+                ui.label("The result is the verdict." if resolving else "Its earlier version is kept.") \
+                    .classes("sb-subtitle").mark("edit-what")
+            ui.space()
+            grow_button(dialog, card)
         # What the entry is on, picked as the new-entry form's header picks
         # it: the dialog could change neither (a tester, 2026-10-15). An
         # untouched target is not sent, so a departed one never resolves again.
@@ -1648,12 +1659,12 @@ def edit_dialog(ctx, n, refresh, *, author: str, resolving: bool = False,
             refs = refs_field(ctx, n.refs, commits).classes("col") \
                 .style("min-width:160px").mark("edit-refs")
         body = ui.textarea("body", value=n.body).props("outlined") \
-            .classes("w-full min-w-[420px]").mark("edit-body")
+            .classes("w-full min-w-[420px] sb-grow").mark("edit-body")
         # Most edits add to a row, and the body's end was a scroll away (the
         # user, 2026-10-01). A resolve's field is the result: no focus here.
         more = ui.textarea("add after the body").props(
             "outlined autogrow" + ("" if resolving else " autofocus")) \
-            .classes("w-full").mark("edit-append")
+            .classes("w-full sb-grow-some").mark("edit-append")
         # A click outside, or Esc, closed the dialog and dropped what was
         # typed (the GUI review, 2026-11-07). It is kept per tab and entry,
         # as the composer keeps its draft, until a save or a discard.
@@ -1836,7 +1847,8 @@ def edit_dialog(ctx, n, refresh, *, author: str, resolving: bool = False,
             from .chrome import own_write       # chrome imports this module
             try:
                 with own_write(ctx, author, [n.id]):
-                    api.supersede(ctx, n.id, author=author, **text,
+                    # The person edits the whole text in view: a section cut is meant.
+                    api.supersede(ctx, n.id, author=author, **text, drop_added=True,
                                   tags=kept + [t for t in final if t not in n.tags and t not in kept],
                                   # unchanged, the tip's, unchecked: an entry in a gone arc saves
                                   **({"arc_id": arc_v} if arc_v != n.arc_id else {}),
@@ -1854,14 +1866,49 @@ def edit_dialog(ctx, n, refresh, *, author: str, resolving: bool = False,
             with client:
                 refresh()
 
-        for field in (body, more):
-            field.on("keydown.meta.enter", _save)
-            field.on("keydown.ctrl.enter", _save)
+        submit_keys(card, _save)
         with ui.row():
             ui.button("save", on_click=_save).props("unelevated color=primary") \
                 .mark("edit-save")
             ui.button("cancel", on_click=dialog.close).props("flat")
     dialog.open()
+
+
+def submit_keys(el, submit, another=None) -> None:
+    """⌘/Ctrl Enter calls `submit` from any field in `el`, and with `another`,
+    Shift Enter calls it: bound on the body alone, the keys did nothing from
+    the other fields (the user, 2026-12-01). In the capture phase, since a
+    select stops the Enter it takes; the emit waits a tick, so the value
+    that select takes reaches the server before the submit."""
+    later = "() => setTimeout(() => emit(), 0)"
+    el.on("keydown.capture.meta.enter", submit, js_handler=later)
+    el.on("keydown.capture.ctrl.enter", submit, js_handler=later)
+    if another:
+        # `prevent` last: Vue runs the guards in order, and before `shift`
+        # it would take the newline from a plain Enter too.
+        el.on("keydown.capture.shift.enter.exact.prevent", another, js_handler=later)
+
+
+def grow_button(dialog, card):
+    """An expand button: the dialog takes the window, and its text fields
+    most of the height (`.sb-big` in theme.py); pressed again, it shrinks.
+    The body and append fields were small for a long entry (the user,
+    2026-12-01)."""
+    def flip():
+        big = "maximized" not in dialog.props
+        if big:
+            dialog.props("maximized")
+            card.classes("sb-big")
+        else:
+            dialog.props(remove="maximized")
+            card.classes(remove="sb-big")
+        word = "shrink" if big else "expand"
+        button.props(f'icon={"close_fullscreen" if big else "open_in_full"} aria-label="{word}"')
+        tip.set_text(word)
+    with ui.button(icon="open_in_full", on_click=flip) \
+            .props('flat dense round size=sm aria-label="expand"').mark("dialog-grow") as button:
+        tip = ui.tooltip("expand")
+    return button
 
 
 def split_tags(value: str) -> list:
@@ -2066,7 +2113,7 @@ def ref_key(o) -> str:
 
 def add_form(ctx, target_type, target_name, refresh, *, author: str,
              arc_id: str | None = None, another=None,
-             start_kind: str | None = None, close=None) -> SimpleNamespace:
+             start_kind: str | None = None, close=None, grow=None) -> SimpleNamespace:
     """Writes go through api.add, which canonicalizes the target name, stamps
     provenance on checks, and takes author keyword-only. `arc_id` is the arc
     the form starts on. With `another`, Shift Enter adds the note and keeps
@@ -2075,16 +2122,18 @@ def add_form(ctx, target_type, target_name, refresh, *, author: str,
     header changes it: the GUI put a note only on the project or on the page's
     object (the user, 2026-10-01). Not an arc: the arc select puts a note in one.
     `start_kind` is the kind it starts as, when this store has it. `close`
-    adds a close button. It returns a handle a dropped file drives
-    (`chrome._dropped`)."""
+    adds a close button, and `grow` draws an expand button. It returns a
+    handle a dropped file drives (`chrome._dropped`)."""
     kinds = ctx.kinds
     labels = list(kinds)
-    with ui.row().classes("items-center gap-2 w-full"):
+    with ui.row().classes("items-center gap-2 w-full").mark("composer-head") as head:
         ui.label("new entry on").classes("sb-stat-label")
         commits = commit_names(ctx)                # once: each picker read it, 70 ms each
         on_type, on_name = target_picker(ctx, target_type, target_name, commits=commits)
         refs = refs_field(ctx, commits=commits).classes("col").style("min-width:160px") \
             .mark("note-refs")
+        if grow:
+            grow()
         if close:                       # Esc alone stranded a visitor with no key to press (2026-11-09)
             ui.button(icon="close", on_click=close) \
                 .props('flat dense round size=sm aria-label="close"').mark("composer-close")
@@ -2095,11 +2144,11 @@ def add_form(ctx, target_type, target_name, refresh, *, author: str,
     # person came to type in, and the rest are settings on it. Outlined like
     # the fields around it: borderless, one typed space hid the placeholder
     # and left no edge to the field (a tester, 2026-10-15).
-    with ui.element("div").classes("sb-composer"):
+    with ui.element("div").classes("sb-composer").mark("composer") as box:
         body = ui.textarea(placeholder="Write an entry in markdown — #tag adds a tag, "
                                        "!task sets the kind") \
             .props('outlined autogrow autofocus aria-label="body"') \
-            .classes("w-full sb-compose-body mb-2").mark("note-body")
+            .classes("w-full sb-compose-body sb-grow mb-2").mark("note-body")
         with ui.row().classes("items-center gap-2 w-full"):
             start = start_kind if start_kind in labels else "note" if "note" in labels \
                 else labels[0]
@@ -2179,12 +2228,8 @@ def add_form(ctx, target_type, target_name, refresh, *, author: str,
                 refresh()
 
         add.on_click(_submit)
-        body.on("keydown.meta.enter", _submit)
-        body.on("keydown.ctrl.enter", _submit)
-        if another:
-            # `prevent` last: Vue runs the guards in order, and before
-            # `shift` it would take the newline from a plain Enter too.
-            body.on("keydown.shift.enter.exact.prevent", lambda: _submit(next_one=True))
+        for part in (head, box):
+            submit_keys(part, _submit, another and (lambda: _submit(next_one=True)))
 
     def _set_target(typ, name):
         on_type.value = typ             # its change handler offers that type's names

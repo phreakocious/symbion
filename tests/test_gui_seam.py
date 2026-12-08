@@ -130,6 +130,7 @@ CLI_STORE_CALLS = ALLOWED_STORE_READS | {
     "jsonl_lines",                                        # a text helper
     "_replace_atomically",                                # a file helper: --merge-hook's settings
     "pending_rows", "rows_by_author", "arcs_by_writer",   # reads: what commit would take,
+    "by_author",                                          # and how a line names their writers,
     "lost_rows",                                          # and a removal only --all takes
     "NOTES_FILE", "ARCS_FILE",
     "session_key", "sessions",                            # reads: the env's agent session,

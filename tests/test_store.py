@@ -1409,6 +1409,34 @@ def test_a_store_is_written_lf_on_every_platform(tmp_path):
         assert b"\r" not in f.read_bytes(), f
 
 
+def test_a_replace_windows_refuses_is_tried_again(tmp_path, monkeypatch):
+    """Windows refuses a rename while another thread or process holds the
+    file open, as the GUI's poll does: an arc write failed so (2026-12-08).
+    A refusal is tried again; one that outlasts the waits is raised, the old
+    file whole and the temp file gone."""
+    f = tmp_path / "x"
+    f.write_text("old\n")
+    real, tries = os.replace, []
+
+    def refusing(n):
+        def replace(a, b):
+            tries.append(a)
+            if len(tries) <= n:
+                raise PermissionError(13, "in use")
+            real(a, b)
+        return replace
+    monkeypatch.setattr(store, "sleep", lambda s: None)
+    monkeypatch.setattr(store.os, "replace", refusing(2))
+    store._replace_atomically(f, "new\n")
+    assert (f.read_text(), len(tries)) == ("new\n", 3)
+    tries.clear()
+    monkeypatch.setattr(store.os, "replace", refusing(99))
+    with pytest.raises(PermissionError):
+        store._replace_atomically(f, "newer\n")
+    assert (f.read_text(), len(tries)) == ("new\n", len(store._REPLACE_WAITS))
+    assert not list(tmp_path.glob(".tmp.*"))
+
+
 def test_a_row_written_with_evidence_loads_and_drops_it(tmp_path):
     """`evidence` never had a writer, and no row in any store held a path:
     deleted 2026-10-09. Every row written before carries `"evidence": []`,

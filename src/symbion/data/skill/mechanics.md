@@ -158,7 +158,7 @@ the summary below reads the local store`).
     wrap: symbion list --side NAME --since wrap`. With no wrap by your side, it
     counts from the store's start. It prints no entries.
 14. While `symbion serve` runs, its URL and the link form for one entry,
-    `<url>/notes?id=<id>`.
+    `<url>/notes?id=<id, or its 10-character tail>`.
 
 At a terminal the summary is a person's: each entry's id opens its page in the
 serve, and items 10 and 14 print without what they ask of an agent.
@@ -202,7 +202,7 @@ An entry's line reads `[labels] [kind, …] TYPE:NAME  lead  id`:
 You are whoever your writes default to: `$SYMBION_AUTHOR`, else the harness
 (`claude` in Claude Code, `codex` in Codex, `antigravity` in Antigravity,
 `hermes` in Hermes Agent, `pi` in Pi), else
-`git config user.name`, else `user`. The default names the harness, not the
+the store's `git config user.name`, else `user`. The default names the harness, not the
 model, since no harness tells its shell which model runs: a review by another
 model passes `--author` to read apart. A person typing `! symbion add …` in a
 session is recorded as the agent unless they pass `--author`. At a terminal the
@@ -235,7 +235,8 @@ the next session start. A pre-registration's body, or a supersede's addition to
 one, does not count; its resolve `--body` does. A
 pre-registration's add says that `resolve --result` closes it whole: in an agent
 session, also once until the next session start. A write whose text holds a
-clock time 2 to 15 minutes ahead (`~19:3xZ` at 19:24Z) gets a note; in an agent
+clock time 2 to 15 minutes ahead (`~19:3xZ`, or `19:31:02 UTC` as `date -u`
+prints it, at 19:24Z) gets a note; in an agent
 session a pre-registration's add refuses instead, and the same command again
 writes it, for a planned time. A `resolve --body` on a question with options
 whose body gives no option on a line of its own says the question reads
@@ -272,7 +273,13 @@ A write prints its id on stdout and its notes on stderr. Where one pipe takes
 both, as in an agent's shell (not on Windows or OpenBSD, whose pipes carry no
 file id), the id prints last, and its line counts the notes
 above it, the `not committed` line aside: `20261126-160744-202532-189  (2 lines
-of notes above)`. Read them: `2>&1 | tail -1` keeps the id's line alone.
+of notes above)`. Read them: `2>&1 | tail -1` keeps the id's line alone. A
+warning, a note that the write stored or did other than what was typed, or
+that the stored entry is likely wrong, prints on that line itself, not above
+it: `20261201-120000-123456-abc  note: git does not know commit 'deadbee' here;
+taken as typed`. When someone else wrote since
+your previous write, the line names those entries too (`1 new from others:
+654321-def`); the block above says who and what.
 
 `show` ends an entry with a line for each entry of this store its body cites,
 by whole id or its 10- or 17-character tail, read through that entry's head

@@ -41,7 +41,8 @@ def _resolved_author(args) -> str:
     if args.author is not None and not args.author.strip():
         raise SystemExit("error: author is required: --author names who writes it; "
                          "leave the flag out for the default")
-    return args.author if args.author is not None else api.author_default()
+    return args.author if args.author is not None else \
+        api.author_default(getattr(args, "store_dir", None))
 
 
 # ---- init ----
@@ -1049,18 +1050,17 @@ def _echo_gotcha_notes(written, ctx) -> None:
     for n in written:
         if "gotcha" in n.tags and "retired" not in n.tags and n.status != "resolved" \
                 and not _hook_targets(n, paths):
-            print(f"note: {n.id} is tagged gotcha, but the hook never prints it: it prints an "
-                  f"entry when a tool call names the entry's file, {reach}", file=sys.stderr)
+            catalog.warn(f"{n.id} is tagged gotcha, but the hook never prints it: it prints an "
+                         f"entry when a tool call names the entry's file, {reach}")
     long = [n for n in written if _hook_targets(n, paths)
             and _gotcha_len(n, lead=True) > summ.GOTCHA_CHARS]
     if not long:
         return
-    print(f"note: the gotcha hook shows a session an entry's first {summ.GOTCHA_CHARS} chars; "
-          "put the trap and its fix in a first paragraph that fits, evidence below it:",
-          file=sys.stderr)
-    for n in long:
-        print(f"  {n.id}  first paragraph {_gotcha_len(n, lead=True)} chars: "
-              f"{summ.clip(n.body, summ.GOTCHA_CHARS)}", file=sys.stderr)
+    catalog.warn("\n".join([
+        f"the gotcha hook shows a session an entry's first {summ.GOTCHA_CHARS} chars; "
+        "put the trap and its fix in a first paragraph that fits, evidence below it:",
+        *(f"  {n.id}  first paragraph {_gotcha_len(n, lead=True)} chars: "
+          f"{summ.clip(n.body, summ.GOTCHA_CHARS)}" for n in long)]))
 
 
 _TEXT_CHARS = 500
@@ -1103,13 +1103,13 @@ def _name_unpicked(store_dir, note) -> None:
     if not note.options or len(found) == 1 or not _first_in_session("note", "unpicked resolve"):
         return
     if found:
-        print(f"note: {note.id[-10:]} reads unanswered: more than one option has a line of its "
-              f"own ({summ.options_line(found)}), so none reads as the answer", file=sys.stderr)
+        catalog.warn(f"{note.id[-10:]} reads unanswered: more than one option has a line of its "
+                     f"own ({summ.options_line(found)}), so none reads as the answer")
         return
-    print(f"note: {note.id[-10:]} reads unanswered: no line this resolve or another writer added "
-          f"is one option's words ({summ.options_line(note.options)}). If the answer is one of "
-          f"them, `symbion undo {note.id[-10:]}` and resolve again with it on a line of its own; "
-          f"a free-text answer stays as written", file=sys.stderr)
+    catalog.warn(f"{note.id[-10:]} reads unanswered: no line this resolve or another writer added "
+                 f"is one option's words ({summ.options_line(note.options)}). If the answer is one of "
+                 f"them, `symbion undo {note.id[-10:]}` and resolve again with it on a line of its own; "
+                 f"a free-text answer stays as written")
 
 
 def _text_added(old: str, new: str) -> int:
@@ -1138,7 +1138,11 @@ class _IdsLast:
     pipe holds stdout to the end, so the ids print below the notes: an
     agent's `2>&1 | tail -1` kept the id alone, and every note went unread
     (2026-11-23). `release` counts the lines above on the last id's line,
-    when the write ends well and they are more than `routine`.
+    when the write ends well and they are more than `routine`, and prints
+    each warning `catalog.warn` held there (2026-12-01). From the first held
+    warning, the stderr after it waits too, in order: a write that ends
+    otherwise prints it all as it came, the warnings as notes, so a refusal
+    stays the last line (review, 2026-12-01).
     # ponytail: Windows and OpenBSD give a pipe no file id, so _one_stream is
     # never true there and the id stays bare."""
 
@@ -1146,11 +1150,21 @@ class _IdsLast:
         self.out, self.err, self.buf = sys.stdout, sys.stderr, io.StringIO()
         self.lines = self.routine = 0
         self.ok = False
+        self.warnings: list[str] = []
+        self.waiting: list = []                  # stderr from the first warning on; (text,) a warning
+        self.news: list[str] = []                # `_say_news`'s ids, as tails
         sys.stdout, sys.stderr = self.buf, self
 
     def write(self, s):
         self.lines += s.count("\n")
+        if self.waiting:
+            self.waiting.append(s)
+            return len(s)
         return self.err.write(s)
+
+    def hold(self, text: str) -> None:
+        self.warnings.append(text.replace("\n", " "))
+        self.waiting.append((text,))
 
     def __getattr__(self, name):                 # the rest of stderr, as it was
         return getattr(self.err, name)
@@ -1158,8 +1172,17 @@ class _IdsLast:
     def release(self) -> None:
         sys.stdout, sys.stderr = self.out, self.err
         text, notes = self.buf.getvalue(), self.lines - self.routine
-        if self.ok and notes > 0 and text.endswith("\n"):
-            text = f"{text[:-1]}  ({summ._count(notes, 'line')} of notes above)\n"
+        ok = self.ok and text.endswith("\n")
+        self.err.writelines(p if isinstance(p, str) else "" if ok else f"note: {p[0]}\n"
+                            for p in self.waiting)
+        self.err.flush()
+        if ok:
+            more = f", +{len(self.news) - _NEWS_CAP} more" if len(self.news) > _NEWS_CAP else ""
+            said = "; ".join([*(f"note: {w}" for w in self.warnings),
+                              *([f"{len(self.news)} new from others: "
+                                 f"{', '.join(self.news[:_NEWS_CAP])}{more}"] if self.news else [])])
+            text = text[:-1] + (f"  {said}" if said else "") + \
+                (f"  ({summ._count(notes, 'line')} of notes above)" if notes > 0 else "") + "\n"
         self.out.write(text)
 
 
@@ -1400,9 +1423,11 @@ One flag covers the file and the pipe: '-' is stdin, as it is for
     if getattr(args, "body_file", None) is None:   # list, resolve, tags, ...
         return
     flag = getattr(args, "body_flag", "--body-file")
+    global _read_stdin
     try:
         args.body = (sys.stdin.read() if args.body_file == "-"
                      else Path(args.body_file).read_text(encoding="utf-8"))
+        _read_stdin = args if args.body_file == "-" else None
     except OSError as e:
         # SystemExit(str) so main() prints it unprefixed and exits 1, the same
         # shape as every other bad-input refusal here. Uncaught, an OSError
@@ -1418,6 +1443,39 @@ One flag covers the file and the pipe: '-' is stdin, as it is for
                 if args.cmd == "supersede" and not adds else "")
         raise SystemExit(f"{args.cmd}: {flag} {args.body_file}: read nothing but whitespace, so "
                          f"nothing was written; check the file or the command feeding it{hint}")
+
+
+_read_stdin = None      # the args whose --body-file - this run read
+# ponytail: refused/ is never swept, and an inline --body or a --from-json - batch
+# is not kept; sweep it with the session cache, or keep those, once one is asked for.
+
+
+def _keep_body() -> Path | None:
+    """Where a refused write's body read from stdin is kept, once, when no
+    row was written: the retry sent the whole heredoc again, and a refusal
+    found late (an option over 60 characters) made that a retype (dogfood,
+    2026-11-07 to 12-01). As git keeps COMMIT_EDITMSG. A failed save says
+    nothing: the refusal is the news."""
+    global _read_stdin
+    args, _read_stdin = _read_stdin, None
+    if args is None or args.wrote or not (args.body or "").strip():
+        return None
+    try:
+        d = _session_cache().parent / "refused"
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{os.getpid()}.md"
+        path.write_text(args.body, encoding="utf-8")
+    except OSError:
+        return None
+    return path
+
+
+def _with_kept_body(msg: str) -> str:
+    """A refusal's line, with where its body is kept: on the same line, so
+    `2>&1 | tail -1` keeps both."""
+    path = _keep_body()
+    return f"{msg}; the body read from stdin is kept: retry with --body-file " \
+           f"{shlex.quote(str(path))}" if path else msg
 
 
 def _body_fields(args, append=False) -> dict:
@@ -1488,8 +1546,8 @@ def _measures_from_flags(flags) -> dict | None:
             except ValueError:
                 continue
             if str(num) != v and math.isfinite(num):
-                print(f"note: --measure {k}={v} is stored as the number {num}; to keep "
-                      f"it as typed, write --measure '{k}=\"{v}\"'", file=sys.stderr)
+                catalog.warn(f"--measure {k}={v} is stored as the number {num}; to keep "
+                             f"it as typed, write --measure '{k}=\"{v}\"'")
             v = num
             break
         out[k] = v
@@ -1668,6 +1726,12 @@ class _Parser(argparse.ArgumentParser):
             message = f"no verb {bad[1]!r}: {_VERB_HINTS[bad[1]]}"
         if re.match(r"argument acmd: invalid choice: 'show'", message):    # dogfood, 2026-11-12
             message = "no `arc show`: `list --arc ID` lists an arc's entries, `arc todo ID` its open boxes"
+        # The summary prints an arc's id, and `arc ID` was the next command typed (dogfood, 2026-12-06).
+        # A typo keeps the verbs argparse lists.
+        elif arc := re.match(r"argument acmd: invalid choice: '([^']*)'", message):
+            a = shlex.quote(arc[1])
+            message += (f"; if {arc[1]!r} is an arc's id, `arc todo {a}` lists its open boxes "
+                        f"and `list --arc {a}` all its entries")
         if "--status: invalid choice: 'parked'" in message and hasattr(self, "parked_kinds"):
             # the summary counts `parked`, and no flag lists every parked kind (2026-10-30)
             message += "; 'parked' is a kind bit, not a status: " + (
@@ -1962,7 +2026,7 @@ def _network(text: str):
 def _catalog_choice(legal, what, store_dir, kinds=(), as_kind=None):
     """`kinds` and `as_kind` for a --type: a kind typed there (`--type bug`)
     is named as one, with the flag that takes it."""
-    parse = _choice(legal, what, lambda v: config.uncomment_hint(store_dir, v) or
+    parse = _choice(legal, what, lambda v: config.catalog_hint(store_dir, v) or
                     f"catalog {what}s are declared in {store_dir / 'symbion.toml'} "
                     f"under [catalogs]", store_dir)
     if not kinds:
@@ -2269,7 +2333,8 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                          "when it was)")
     li.add_argument("--all", action="store_true", help="include superseded entries")
     li.add_argument("--author", metavar="NAME",
-                    help="only entries whose newest version NAME wrote")
+                    help="only entries whose newest version NAME wrote; @user, the store's "
+                         "git user.name")
     li.add_argument("--side", metavar="NAME",
                     help="in a shared store, only entries raised on side NAME, a clone's "
                          "git user.name")
@@ -2354,6 +2419,9 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
     spa.add_argument("--prepend", action="store_true",
                      help="put the --body/--body-file text above the current body, as its "
                           "new lead; refused on a pre-registration")
+    sp.add_argument("--drop-added", dest="drop_added", action="store_true",
+                    help="with a whole new --body: write it even though it drops the sections "
+                         "added below the entry's text, which --body alone refuses")
     sp.add_argument("--status", default=None, choices=sorted(store.STATUSES),
                     help="set the status; `resolve ID` is the usual way to close")
     sp.add_argument("--kind", default=None, metavar="KIND",
@@ -2706,8 +2774,9 @@ def _list_header(total: int, shown: int, hidden: list[str],
 
 
 _NEIGHBOUR_CAP = 3
-_AUTHOR_HELP = ("who writes it (default: $SYMBION_AUTHOR, else the agent whose shell "
-                "runs this, else git user.name)")
+_AUTHOR_HELP = ("who writes it: a name, or @user for the store's git user.name (default: "
+                "$SYMBION_AUTHOR, else the agent whose shell runs this, else the store's "
+                "git user.name)")
 _ROW_AUTHOR_HELP = _AUTHOR_HELP + (". The agent, gui or cli that ran the write is "
                                    "stamped beside it")
 _ERROR_CAP = 10
@@ -2722,20 +2791,42 @@ def _name_stale_bodies(store_dir, old: str, prefix: bool = False) -> None:
     every row with an `a` in it after a rename of `a` (2026-10-05). And in
     its case: an item named in plain words named the rows that used those
     words capitalized, about something else, and none about the item
-    (2026-10-22)."""
+    (2026-10-22). Bodies cite a file by its last part too: a path's last
+    part gets a line of its own for the rows the whole path missed, since
+    another file may share it (2026-12-04)."""
+    pat, hits = _bodies_naming(store_dir, old, prefix)
+    if hits:
+        print(f"note: {old} is still in the body of {summ._count(len(hits), 'entry')}: "
+              f"{_ids_capped(hits)}; supersede each to update it (list --grep {shlex.quote(pat)})",
+              file=sys.stderr)
+    base = old.rsplit("/", 1)[-1]
+    if prefix or base in (old, ""):
+        return
+    seen = {n.id for n in hits}
+    pat, also = _bodies_naming(store_dir, base)
+    if also := [n for n in also if n.id not in seen]:
+        print(f"note: {base}, the old name's last part, is in the body of "
+              f"{summ._count(len(also), 'more entry')}: {_ids_capped(also)}; "
+              f"another file may share it, so check each (list --grep {shlex.quote(pat)})",
+              file=sys.stderr)
+
+
+def _bodies_naming(store_dir, name: str, prefix: bool = False):
+    """The `list --grep` pattern for `name` as a word in its case (a commit
+    `prefix`: any case, open at its end), and the heads whose body it matches."""
     word = lambda c: c.isalnum() or c == "_"            # noqa: E731, what \b sees
-    pat = ((r"\b" if word(old[0]) else "") + re.escape(old)
-           + (r"\b" if word(old[-1]) and not prefix else ""))
+    pat = ((r"\b" if word(name[0]) else "") + re.escape(name)
+           + (r"\b" if word(name[-1]) and not prefix else ""))
     if not prefix:
         pat = f"(?-i:{pat})"                           # so the printed grep agrees
     grep = re.compile(pat, re.I | re.M)                # list --grep's flags
-    hits = store.newest_first(n for n in store.heads(store.load(store_dir))
-                              if grep.search(n.body or ""))
-    if hits:
-        ids = ", ".join(n.id for n in hits[:_NEIGHBOUR_CAP])
-        more = f", +{len(hits) - _NEIGHBOUR_CAP} more" if len(hits) > _NEIGHBOUR_CAP else ""
-        print(f"note: {old} is still in the body of {summ._count(len(hits), 'entry')}: {ids}{more}; "
-              f"supersede each to update it (list --grep {shlex.quote(pat)})", file=sys.stderr)
+    return pat, store.newest_first(n for n in store.heads(store.load(store_dir))
+                                   if grep.search(n.body or ""))
+
+
+def _ids_capped(notes) -> str:
+    more = f", +{len(notes) - _NEIGHBOUR_CAP} more" if len(notes) > _NEIGHBOUR_CAP else ""
+    return ", ".join(n.id for n in notes[:_NEIGHBOUR_CAP]) + more
 
 
 def _name_open_neighbours(store_dir, written) -> None:
@@ -2801,13 +2892,16 @@ def _name_unmerged_fixes(cfg, store_dir, written) -> None:
     Only after an entry with a bit: a note or a decision records no fault a
     fix could settle. And only a row's newest commit ref, the one `resolve
     --ref` appends: an older ref a kept prototype branch held named a row
-    resolved on this branch (dogfood, 2026-11-09)."""
+    resolved on this branch (dogfood, 2026-11-09).
+
+    Never a pre-registration's: its commit is the build it was judged at, not
+    a fix, and such notes buried the one that helped (dogfood, 2026-12-07)."""
     new = {n.id for n in written}
     heads = store.heads(store.load(store_dir))
     done = [h for t in dict.fromkeys(n.target for n in written if n.target.type != "project"
                                      and (n.spec.status or n.spec.verdict))
             for h in store.query(heads, target_type=t.type, target_name=t.name,
-                                 status="resolved") if h.id not in new]
+                                 status="resolved") if h.id not in new and not h.spec.verdict]
     newest = {h.id: shas[-1] for h in done
               if (shas := [r.name for r in h.refs if r.type == "commit" and r.name])}
     away = gitref.unmerged(cfg, list(newest.values()))
@@ -2856,8 +2950,8 @@ def _name_catalog_misses(cfg, fields, written) -> None:
     miss = list(dict.fromkeys(f"{t.type}:{t.name}" for t in names if t.name not in known[t.type]))
     if miss:
         more = f", +{len(miss) - 5} more" if len(miss) > 5 else ""
-        print(f"note: {len(miss)} of {len(every)} names not in their catalog, stored as typed: "
-              f"{', '.join(miss[:5])}{more}", file=sys.stderr)
+        catalog.warn(f"{len(miss)} of {len(every)} names not in their catalog, stored as typed: "
+                     f"{', '.join(miss[:5])}{more}")
 
 
 # A cited row: an id or its start (a date, a dash, more digits, hex or a
@@ -2884,13 +2978,15 @@ def _name_unknown_ids(store_dir, texts, where="the body") -> None:
         there = [ids for _, ids in _sibling_ids(store_dir)]
         miss = [tok for tok in miss if not any(_held(other, tok) for other in there)]
     if miss:      # one line: a retro citing another store's rows printed four (2026-10-11)
-        print(f"note: no entry in this store matches {', '.join(miss)} (cited in {where})",
-              file=sys.stderr)
+        catalog.warn(f"no entry in this store matches {', '.join(miss)} (cited in {where})")
 
 
-# A clock time, HH:MMZ or HH:MxZ, with a date before or after it or none; not
-# the MM:SS of an HH:MM:SSZ, nor a span after it (`19:30Z 10-15 minutes`).
-_CLOCK = re.compile(r"(?:(\d{4})-)?(?:(\d\d)-(\d\d)[ T])?~?(?<![:\d])([01]?\d|2[0-3]):([0-5])([\dx])Z\b"
+# A clock time, HH:MMZ or HH:MxZ, seconds or not, or with ` UTC` as `date -u`
+# prints it (a time copied from it was missed, 2026-12-01); with a date before
+# or after it or none; not the MM:SS of an HH:MM:SSZ, nor a span after it
+# (`19:30Z 10-15 minutes`).
+_CLOCK = re.compile(r"(?:(\d{4})-)?(?:(\d\d)-(\d\d)[ T])?~?(?<![:\d])([01]?\d|2[0-3]):([0-5])([\dx])"
+                    r"(?::[0-5]\d)?(?:Z| UTC)\b"
                     r"(?: (\d\d)-(\d\d)\b(?! ?(?:mins?|minutes?|h|hrs?|hours?|s|secs?|seconds?)\b))?")
 
 
@@ -2904,9 +3000,8 @@ def _name_future_times(texts, stamp) -> None:
     time, which no token is ahead of."""
     now = store.written_at(None, stamp).astimezone(timezone.utc)
     if toks := _future_times(texts, now):
-        print(f"note: {', '.join(toks)} {'is' if len(toks) == 1 else 'are'} later than this write's "
-              f"clock, {now:%H:%M}Z: a time meant as now is wrong (`date -u`); a planned one is fine",
-              file=sys.stderr)
+        catalog.warn(f"{', '.join(toks)} {'is' if len(toks) == 1 else 'are'} later than this write's "
+                     f"clock, {now:%H:%M}Z: a time meant as now is wrong (`date -u`); a planned one is fine")
 
 
 def _future_times(texts, now) -> list[str]:
@@ -2958,18 +3053,23 @@ def _name_new_items(store_dir, written, before=()) -> None:
         # 2026-11-08). A batch that big is one line.
         shown = ", ".join(f"item:{x}" for x in refs[:3]) + (
             f", +{len(refs) - 3} more" if len(refs) > 3 else "")
-        print(f"note: {len(refs) + len(fresh)} new item names, more than {_GUESS_CAP}, so none "
-              f"was checked against the stored names for a typo"
-              + (f"; these refs start new items: {shown}" if refs else ""), file=sys.stderr)
+        catalog.warn(f"{len(refs) + len(fresh)} new item names, more than {_GUESS_CAP}, so none "
+                     f"was checked against the stored names for a typo"
+                     + (f"; these refs start new items: {shown}" if refs else ""))
         return
     for name in refs:
         near = _containing(others, name)
-        print(f"note: no other entry names item:{name}, so this ref starts a new item"
-              + catalog.did_you_mean(name, prior)
-              + (f"; these contain it: {near}" if near else ""), file=sys.stderr)
+        catalog.warn(f"no other entry names item:{name}, so this ref starts a new item"
+                     + catalog.did_you_mean(name, prior)
+                     + (f"; these contain it: {near}" if near else ""))
     for name in fresh:
-        if guess := catalog.did_you_mean(name, prior):
-            print(f"note: no other entry names item:{name}{guess}", file=sys.stderr)
+        # A stored name that holds it is near too: a fuzzy match missed
+        # `relay` beside `relay: the listener on port 9000` (2026-12-02).
+        guess = catalog.did_you_mean(name, prior)
+        near = _containing(others, name, "item")
+        if guess or near:
+            catalog.warn(f"no other entry names item:{name}{guess}"
+                         + (f"; these contain it: {near}" if near else ""))
 
 
 def _containing(notes, name: str, typ: str | None = None) -> str:
@@ -2999,8 +3099,8 @@ def _name_near_tags(store_dir, written) -> None:
                       key=lambda t: (-have[t], t))
         if near:
             names = ", ".join(f"{t!r} ({have[t]})" for t in near)
-            print(f"note: new tag {tag!r}; this store has {names}: if they mean the "
-                  f"same, reuse it", file=sys.stderr)
+            catalog.warn(f"new tag {tag!r}; this store has {names}: if they mean the "
+                         f"same, reuse it")
 
 
 def _name_unchecked(written) -> None:
@@ -3014,8 +3114,8 @@ def _name_unchecked(written) -> None:
         return
     what = (f"this {miss[0].kind} entry" if len(miss) == 1 else
             f"{len(miss)} entries ({', '.join(sorted({n.kind for n in miss}))})")
-    print(f"note: no --checked on {what}: it has a state but names no run; --checked "
-          f"names what ran", file=sys.stderr)
+    catalog.warn(f"no --checked on {what}: it has a state but names no run; --checked "
+                 f"names what ran")
 
 
 def _name_whole_resolve(ctx, written) -> None:
@@ -3058,9 +3158,9 @@ def _name_dirty(ctx, written) -> None:
            if count else "uncommitted changes")    # a [provenance] command may name none
     if prov.get("dirty_tree"):
         print(f"note: {tree} has {has}, so {what} `unverifiable (dirty tree)` until one "
-              f"commit holds this exact tree, each of those paths as it is now, and then "
-              f"`committed as SHA`. An edit before that commit keeps it unverifiable. A run "
-              f"outside the repo takes --external", file=sys.stderr)
+              f"commit holds this exact tree, each of those paths as it is now and no other "
+              f"path changed or added, and then `committed as SHA`. A run outside the repo "
+              f"takes --external", file=sys.stderr)
         return
     me = " ".join(filter(None, ["symbion", _named_store(ctx)]))
     print(f"note: {tree} has {has}, so {what} "
@@ -3077,9 +3177,9 @@ def _name_past_due(written) -> None:
     for n in written:
         state = store.due_state(n.due) if n.due and store.read_status(n) == "open" else None
         if state and state[0]:
-            print(f"note: --due {n.due} has passed: {n.id[-10:]} reads overdue "
-                  f"at every session start from now; give a later date if that "
-                  f"window is still open", file=sys.stderr)
+            catalog.warn(f"--due {n.due} has passed: {n.id[-10:]} reads overdue "
+                         f"at every session start from now; give a later date if that "
+                         f"window is still open")
 
 def _name_kept_options(store_dir, old, note) -> None:
     """`supersede` without --option keeps a question's options, and the GUI
@@ -3117,9 +3217,8 @@ def _name_dropped(old, note, *, refs: bool, tags: bool) -> None:
         gone = [label(v) for v in was if v not in now]
         if on and gone:
             # A ref is dropped only past a leading '' now: no advice for that.
-            print(f"note: --{flag} replaced the {flag}s, dropping {', '.join(gone)}"
-                  + (f"; --add-{flag} adds one and keeps the rest" if flag == "tag" else ""),
-                  file=sys.stderr)
+            catalog.warn(f"--{flag} replaced the {flag}s, dropping {', '.join(gone)}"
+                         + (f"; --add-{flag} adds one and keeps the rest" if flag == "tag" else ""))
 
 
 def _say_body_dropped(store_dir, by_id, tip, note) -> None:
@@ -3127,13 +3226,15 @@ def _say_body_dropped(store_dir, by_id, tip, note) -> None:
     sentence, it replaced a resolved row's report and the resolution added
     below it, at exit 0 (dogfood, 2026-10-15). Name the added-below sections
     the rewrite lost, counted as `show` marks them. `by_id` is the store
-    before the write: the row keeps its id, so its old version moved."""
+    before the write: the row keeps its id, so its old version moved. Since
+    2026-12-08 the store refuses that write unless --drop-added, so this
+    names what --drop-added let go."""
     after = {n.id: n for n in store.load(store_dir)}
     lost = summ._amendments(by_id, tip) - summ._amendments(after, note)
     if lost > 0:
-        print(f"note: --body replaced the whole text, dropping "
-              f"{summ._count(lost, 'added-below section')}; --append adds below and keeps them",
-              file=sys.stderr)
+        catalog.warn(f"--body replaced the whole text, dropping "
+                     f"{summ._count(lost, 'added-below section')}, as --drop-added allowed; "
+                     f"the earlier version keeps them (`show {note.id[-10:]}` names it)")
 
 
 def _echo_clipped_heads(store_dir, written) -> None:
@@ -3297,8 +3398,7 @@ def _name_archived_arcs(store_dir, written) -> None:
                     and not n.spec.parked and store.read_status(n) == "open")
     for arc, k in boxes.items():
         what = "this open entry lists" if k == 1 else f"these {k} open entries list"
-        print(f"note: arc {arc} is archived: {what} outside arcs (list --arc {arc} --status open)",
-              file=sys.stderr)
+        catalog.warn(f"arc {arc} is archived: {what} outside arcs (list --arc {arc} --status open)")
 
 
 def _no_note(note_id: str, store_dir=None) -> None:
@@ -3336,8 +3436,7 @@ def _say_tip(store_dir, nid: str):
     except KeyError:
         return None                              # the verb's own no-note message
     if tip.id != nid:
-        print(f"note: {nid} was superseded by {tip.id}; this applies to {tip.id}",
-              file=sys.stderr)
+        catalog.warn(f"{nid} was superseded by {tip.id}; this applies to {tip.id}")
     return tip
 
 
@@ -3628,15 +3727,15 @@ def _say_pending(ctx) -> None:
         n = summ._count(len(store.entries(left)), 'entry')
         flag = _sessionless_take(ctx, rows, left) if left else None
         more = ("" if not left else
-                f"; {cmd} {flag} also takes {n} no agent session wrote ({store.rows_by_author(left)})"
-                if flag else f"; it leaves {n} of {_others()} ({store.rows_by_author(left)}){_newest(left)}")
+                f"; {cmd} {flag} also takes {n} no agent session wrote ({store.by_author(store.rows_by_author(left))})"
+                if flag else f"; it leaves {n} of {_others()} ({store.by_author(store.rows_by_author(left))}){_newest(left)}")
         print(f"note: {summ._count(len(store.entries(mine)), 'entry')} not committed "
-              f"({store.rows_by_author(mine)}): {cmd}{more}", file=sys.stderr)
+              f"({store.by_author(store.rows_by_author(mine))}): {cmd}{more}", file=sys.stderr)
         return
     arcs = gitref.registry_modified(ctx.store_dir)
     if rows:
         print(f"note: {summ._count(len(store.entries(rows)), 'entry')} not committed "
-              f"({store.rows_by_author(rows)}){_newest(rows)}, none of them yours: "
+              f"({store.by_author(store.rows_by_author(rows))}){_newest(rows)}, none of them yours: "
               + (f"{cmd} {flag} takes them now, as no agent session wrote them"
                  if (flag := _sessionless_take(ctx, rows, rows)) else f"{cmd} --all takes them")
               + (f"; arcs.jsonl changed too: {cmd} takes it" if arcs else ""),
@@ -3663,6 +3762,8 @@ def _say_news(ctx, wrote) -> None:
     repeated the same news (2026-10-15)."""
     if found := _news(ctx, wrote):
         _print_news(*found, file=sys.stderr)
+        if isinstance(sys.stderr, _IdsLast):     # the ids again on the id's line, for `tail -1`
+            sys.stderr.news = [h.id[-10:] for h in found[1]]
 
 
 def _news(ctx, wrote, commit: bool = False):
@@ -3673,7 +3774,7 @@ def _news(ctx, wrote, commit: bool = False):
     user's answers waited hours for the next session start (2026-11-03)."""
     if sys.stdout.isatty():
         return None
-    reader = api.author_default()
+    reader = api.author_default(ctx.store_dir)
     side = store.read_side(ctx.store_dir)
     # The other side's `claude` is someone else here: its write is no news
     # (the head is filtered below), and it must not move the writer's cutoff.
@@ -3721,7 +3822,7 @@ def _pulled_news(ctx, p):
     write, commit or session start (audit, 2026-11-08)."""
     if not p.brought:
         return None
-    reader = api.author_default()
+    reader = api.author_default(ctx.store_dir)
     side = store.read_side(ctx.store_dir)
     loaded = summ.seen_from(store.load(ctx.store_dir), side)
     by_id, brought = {n.id: n for n in loaded}, set(p.brought)
@@ -3789,11 +3890,11 @@ def _say_dropped(tip, note) -> None:
     store's rows lost that text from the head unseen. A kind change names
     what it drops the same way (`api.kind_losses`)."""
     if lost := api.kind_losses(tip, note.kind, note.spec) if tip is not None else []:
-        print(f"note: the move to {note.kind!r} drops {', '.join(lost)}"
-              + (": it leaves the open views with no resolve"
-                 if "status open" in lost else "")
-              + f". Its earlier version {note.supersedes} keeps them "
-              f"(show {note.supersedes} --all --json)", file=sys.stderr)
+        catalog.warn(f"the move to {note.kind!r} drops {', '.join(lost)}"
+                     + (": it leaves the open views with no resolve"
+                        if "status open" in lost else "")
+                     + f". Its earlier version {note.supersedes} keeps them "
+                     f"(show {note.supersedes} --all --json)")
         return
     gone = store.unholdable(tip) if tip is not None and note.kind == tip.kind else []
     if gone:
@@ -3801,10 +3902,10 @@ def _say_dropped(tip, note) -> None:
                                                                 ("status", {"status", "due"}))
                               if keys & set(gone)),
                             *(["is not a question"] if "options" in gone else [])])
-        print(f"note: kind {note.kind!r} {why}, so {note.id} drops "
-              f"{', '.join(gone)}; its earlier version {note.supersedes} keeps them "
-              f"(show {note.supersedes} --all --json). "
-              f"To keep the text on the head, add it to the body", file=sys.stderr)
+        catalog.warn(f"kind {note.kind!r} {why}, so {note.id} drops "
+                     f"{', '.join(gone)}; its earlier version {note.supersedes} keeps them "
+                     f"(show {note.supersedes} --all --json). "
+                     f"To keep the text on the head, add it to the body")
 
 
 def _name_sweep_drops(store_dir, before: set) -> None:
@@ -3820,9 +3921,8 @@ def _name_sweep_drops(store_dir, before: set) -> None:
     if old:
         fields = ", ".join(sorted({k for o in old for k in store.unholdable(o)}))
         more = f" (+{len(old) - 1} more)" if len(old) > 1 else ""
-        print(f"note: {summ._count(len(old), 'entry')} dropped {fields}, a field its kind "
-              f"cannot hold; the old entry keeps it: show {old[0].id} --all --json{more}",
-              file=sys.stderr)
+        catalog.warn(f"{summ._count(len(old), 'entry')} dropped {fields}, a field its kind "
+                     f"cannot hold; the old entry keeps it: show {old[0].id} --all --json{more}")
 
 
 def _held(ids, tok: str) -> list[str]:
@@ -4035,8 +4135,10 @@ def _dispatch(args, ctx) -> int:
             # The outcome first: a bare refusal at exit 1 read as a warning
             # beside a commit that exited 0 (2026-11-01).
             where = "--from-json " if args.from_json else "nothing was written: "
-            for _, e, *row in errors[:_ERROR_CAP]:
-                print(f"add: {where}{e}", file=sys.stderr)
+            for i, (_, e, *row) in enumerate(errors[:_ERROR_CAP]):
+                line = f"add: {where}{e}"
+                last = not args.from_json and i == len(errors[:_ERROR_CAP]) - 1
+                print(_with_kept_body(line) if last else line, file=sys.stderr)
                 if row:
                     _name_named_project_rows(ctx, row[0])
             if args.from_json:
@@ -4056,18 +4158,19 @@ def _dispatch(args, ctx) -> int:
         # Each time marked alone: a retry that fixed one of two was refused for
         # the other, and told to run the same command again (audit, 2026-11-28).
         if fresh := [t for t in ahead if _first_in_session("future", t, unmarked=False)]:
-            print(f"add: nothing was written: {', '.join(fresh)} "
-                  f"{'is' if len(fresh) == 1 else 'are'} later than the clock, {now:%H:%M}Z, and a "
-                  f"pre-registration's text cannot change after the write. A time meant as now is "
-                  f"wrong (`date -u`); a planned one: run the same command again", file=sys.stderr)
+            print(_with_kept_body(
+                f"add: nothing was written: {', '.join(fresh)} "
+                f"{'is' if len(fresh) == 1 else 'are'} later than the clock, {now:%H:%M}Z, and a "
+                f"pre-registration's text cannot change after the write. A time meant as now is "
+                f"wrong (`date -u`); a planned one: run the same command again"), file=sys.stderr)
             return 1
         try:
             written = api.add_fields(ctx, fields)
         except store.Twin as e:
             if not args.from_json:          # a retry: the id it wrote first
                 print(e.pairs[0][1])
-                print(f"note: an identical entry is already stored: {e.pairs[0][1]}; "
-                      f"nothing written", file=sys.stderr)
+                catalog.warn(f"an identical entry is already stored: {e.pairs[0][1]}; "
+                             f"nothing written")
                 return 0
             for i, nid in e.pairs[:_ERROR_CAP]:
                 print(f"add: --from-json line {rows[i][0]}: identical to stored entry {nid}; "
@@ -4365,7 +4468,7 @@ def _dispatch(args, ctx) -> int:
             arcs = {a.id: a for a in store.load_arcs(store_dir)}
             # The reader as summary has it: at a terminal the person, who
             # has no one else's line to be shown.
-            reader = None if sys.stdout.isatty() else api.author_default()
+            reader = None if sys.stdout.isatty() else api.author_default(store_dir)
             # A superseded row's head carries its added lines, and a full body
             # shows them: `added` walks the chain, k versions cost k² clips.
             bare = args.full or bool(args.note_id)
@@ -4409,14 +4512,15 @@ def _dispatch(args, ctx) -> int:
                 # It printed `already resolved`, then `edited in place` at exit 0,
                 # which contradicted, and there was nothing to add (2026-10-09 review).
                 print(tip.id)
-                print(f"note: {tip.id} is already resolved and there is nothing to add, "
-                      f"so nothing was written", file=sys.stderr)
+                catalog.warn(f"{tip.id} is already resolved and there is nothing to add, "
+                             f"so nothing was written")
                 return 0
             # A second resolve appended a second judgment, which a prediction
             # keeps for good (2026-10-31); the user chose a refusal (2026-11-02).
-            print(f"resolve: {tip.id} is already resolved, so nothing was written; "
-                  f"`symbion supersede {tip.id[-10:]} --append --body TEXT` adds below it, "
-                  f"and `supersede -h` lists its other changes", file=sys.stderr)
+            print(_with_kept_body(
+                f"resolve: {tip.id} is already resolved, so nothing was written; "
+                f"`symbion supersede {tip.id[-10:]} --append --body TEXT` adds below it, "
+                f"and `supersede -h` lists its other changes"), file=sys.stderr)
             return 1
         try:
             note = api.supersede(ctx, args.id, author=_resolved_author(args),
@@ -4449,8 +4553,8 @@ def _dispatch(args, ctx) -> int:
                         f"this open pre-registration on a reading outside this repo")
             else:
                 hint = "a reading outside this repo is a new entry: add --external"
-            print(f"supersede: --external: {tip.id} is stamped with a commit, and a "
-                  f"supersede keeps the stamp; {hint}", file=sys.stderr)
+            print(_with_kept_body(f"supersede: --external: {tip.id} is stamped with a commit, "
+                                  f"and a supersede keeps the stamp; {hint}"), file=sys.stderr)
             return 1
         fields = _body_fields(args)
         measures = _measures_from_flags(args.measures)
@@ -4514,7 +4618,7 @@ def _dispatch(args, ctx) -> int:
                                       ctx.kinds)
             api.check_refs(ctx.input_types, _refs_from_flags(args.rm_refs), ctx.kinds)
         except ValueError as e:
-            print(f"supersede: {e}", file=sys.stderr)
+            print(_with_kept_body(f"supersede: {e}"), file=sys.stderr)
             return 1
         if replace_refs:                               # `--ref ''` alone: none
             fields["refs"] = new_refs
@@ -4531,7 +4635,8 @@ def _dispatch(args, ctx) -> int:
                                  add_refs=[] if replace_refs else _refs_from_flags(args.refs or ()),
                                  rm_refs=_refs_from_flags(args.rm_refs),
                                  add_measurements=measures,
-                                 rm_measurements=args.rm_measures or None, **fields)
+                                 rm_measurements=args.rm_measures or None,
+                                 drop_added=args.drop_added, **fields)
         except KeyError:
             _no_note(args.id, store_dir)
             return 1
@@ -4576,8 +4681,8 @@ def _dispatch(args, ctx) -> int:
             for r in rows:
                 print(f"  {mark}{(r.get('id') or '?')[-10:]}  {r.get('author') or '?'}  "
                       f"{r.get('kind') or '?'}  {summ.clip(r.get('body') or '', 60)}".rstrip())
-        arcs = store.arcs_by_writer(store_dir)
-        said = ([f"entries {store.rows_by_author(mine)}"] if mine else []) + \
+        arcs = store.by_author(store.arcs_by_writer(store_dir))
+        said = ([f"entries {store.by_author(store.rows_by_author(mine))}"] if mine else []) + \
             ([_REMOVED.format(summ._count(len(lost), "line"))] if lost and args.everyone else []) + \
             ([f"arc changes {arcs}"] if arcs else []) + \
             ([f"{summ._count(len(files), 'file')}"] if files else [])
@@ -4588,7 +4693,7 @@ def _dispatch(args, ctx) -> int:
         for f in files:
             print(f"  {f}")
         if left:
-            print(f"would leave, {_others()}': entries {store.rows_by_author(left)}")
+            print(f"would leave, {_others()}': entries {store.by_author(store.rows_by_author(left))}")
             listed(store.entries(left))
         if lost and not args.everyone:
             print(f"would leave, {_NO_COPY}: {_REMOVED.format(summ._count(len(lost), 'line'))}")
@@ -4627,7 +4732,7 @@ def _dispatch(args, ctx) -> int:
             take = (f"{cmd} {flag} takes them now, as no agent session wrote them" if flag
                     else f"{cmd} --all takes them")
             print(f"left pending, {'other writers' if flag else _others()}': entries "
-                  f"{store.rows_by_author(left)}"
+                  f"{store.by_author(store.rows_by_author(left))}"
                   f"{_newest(left)}: {take}")
         if lost := store.lost_rows(store_dir):
             ids = ", ".join((r.get("id") or "?")[-10:] for r in lost[:3])
@@ -4689,7 +4794,7 @@ def _dispatch(args, ctx) -> int:
         bits = []
         if notes:
             bits.append(f"{summ._count(notes, 'entry')} "
-                        f"({store.rows_by_author(store.pending_rows(store_dir))})")
+                        f"({store.by_author(store.rows_by_author(store.pending_rows(store_dir)))})")
         if registry:
             bits.append("arc changes")
         if bits:
@@ -4791,7 +4896,7 @@ def _dispatch(args, ctx) -> int:
         at_terminal = sys.stdout.isatty() and not (args.json or args.hook)
         read_at = store._now_iso() if args.hook else None
         deadline = time.monotonic() + HOOK_DEADLINE
-        reader = None if at_terminal else api.author_default()
+        reader = None if at_terminal else api.author_default(store_dir)
         sync, told, news = _hook_pull(ctx) if args.hook else ([], [], None)   # before the summary reads it
         untrusted = _untrusted_note(ctx) if args.hook else None  # each session until `trust`
         if untrusted:
@@ -5363,7 +5468,8 @@ def _main(argv) -> int:
                   "merge.symbion.driver in the clone's .git/config)", file=sys.stderr)
             return 2
         return merge.driver(Path(argv[1]), Path(argv[2]), Path(argv[3]), argv[4])
-    ctx = held = None
+    global _read_stdin
+    ctx = held = _read_stdin = None
     try:
         dir_value, rest = _extract_dir(argv)
         if rest[:1] in (["-V"], ["--version"]):
@@ -5441,13 +5547,19 @@ def _main(argv) -> int:
         # repeatedly, 2026-10-14).
         rest, said = _alternates(rest, ctx.kinds, ctx.input_types)
         args = parser.parse_args(rest)
-        ids = args.cmd in ("add", "resolve", "supersede") or args.cmd == "arc" and args.acmd == "seed"
+        # Not a seed's dry run: it lists names, and the last one took the
+        # warnings as if they were part of it (review, 2026-12-01).
+        ids = args.cmd in ("add", "resolve", "supersede") \
+            or args.cmd == "arc" and args.acmd == "seed" and not args.dry_run
         if ids and sys.stdout is not None and not sys.stdout.isatty() and _one_stream():
             held = _IdsLast()
         for line in said:                        # once it ran: a refusal says its own
             if _first_in_session("alt", line):
-                print(f"note: {line}", file=sys.stderr)
+                catalog.warn(line)
         args.argv = argv                         # serve --reload re-runs it
+        args.store_dir = ctx.store_dir           # whose git user the author defaults to
+        if getattr(args, "author", None) == api.USER:
+            args.author = api.user_author(ctx.store_dir)
         args.wrote = set()                       # a write's rows, for _say_news
         args.unreadable = unreadable             # for `skill`
         if no_store is not None:
@@ -5459,6 +5571,9 @@ def _main(argv) -> int:
         try:
             with scope:
                 rc = _dispatch(args, ctx)
+            if rc == 1 and (kept := _keep_body()):     # a refusal the command printed
+                print(f"symbion: the body read from stdin is kept: retry with --body-file "
+                      f"{shlex.quote(str(kept))}", file=sys.stderr)
         finally:
             # Only where that repo decided something (api.Ctx.consulted): on
             # every read, then every write, it was noise, so a real mismatch
@@ -5508,7 +5623,7 @@ def _main(argv) -> int:
             return 0
         if isinstance(code, int):
             return code
-        print(str(code), file=sys.stderr)
+        print(_with_kept_body(str(code)), file=sys.stderr)
         return 1
     except subprocess.CalledProcessError:
         # config.project_root()'s `git worktree list --porcelain` and
@@ -5557,16 +5672,16 @@ def _main(argv) -> int:
                   file=sys.stderr)
         return 1
     except (catalog.CatalogError, catalog.AmbiguousName) as e:
-        print(f"error: {_untrusted(ctx, e)}", file=sys.stderr)
+        print(_with_kept_body(f"error: {_untrusted(ctx, e)}"), file=sys.stderr)
         return 1
     except store.ReadOnly as e:
-        print(f"error: {e} (SYMBION_READ_ONLY is set)", file=sys.stderr)
+        print(_with_kept_body(f"error: {e} (SYMBION_READ_ONLY is set)"), file=sys.stderr)
         return 1
     except RuntimeError as e:                    # CatalogError subclasses this;
-        print(f"error: {e}", file=sys.stderr)    # its own clause must come first
+        print(_with_kept_body(f"error: {e}"), file=sys.stderr)    # its own clause must come first
         return 1
     except ValueError as e:                      # AmbiguousName subclasses this;
-        print(f"error: {_untrusted(ctx, e)}", file=sys.stderr)    # its own clause must come first
+        print(_with_kept_body(f"error: {_untrusted(ctx, e)}"), file=sys.stderr)    # its own clause must come first
         return 1
     finally:
         if held:

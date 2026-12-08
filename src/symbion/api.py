@@ -153,12 +153,14 @@ def _git_user_name(cwd=None) -> str:
     # patches `cli.subprocess.run`, which is the same module object
     # only while this file says `import subprocess`. A `from subprocess import
     # run` edit here silently unhooks that patch point.
+    if cwd is not None and not os.path.isdir(cwd):    # a store not made yet: the caller's
+        cwd = None
     r = subprocess.run(["git", "config", "user.name"], cwd=cwd, capture_output=True, text=True,
                        encoding="utf-8")
     return r.stdout.strip()
 
 
-def author_default() -> str:
+def author_default(store_dir=None) -> str:
     """The CLI rule: SYMBION_AUTHOR > "codex" if CODEX_THREAD_ID > "hermes" if
     HERMES_AGENT > "antigravity" if ANTIGRAVITY_CONVERSATION_ID > "pi" if
     AI_AGENT is pi > "claude" if CLAUDECODE > git user.name > "user". Each
@@ -166,14 +168,26 @@ def author_default() -> str:
     attribution self-configuring. Claude comes last: a Codex, a Hermes, an agy
     or a Pi launched from a Claude Code session inherits CLAUDECODE, and the
     innermost agent is the one writing."""
-    return os.environ.get("SYMBION_AUTHOR") or shell_author()
+    return os.environ.get("SYMBION_AUTHOR") or shell_author(store_dir)
 
 
-def shell_author() -> str:
+def shell_author(store_dir=None) -> str:
     """author_default without $SYMBION_AUTHOR: the agent whose shell runs
-    this (store.agent_marker), else the git user. A reader that differs from
-    it was set by hand."""
-    return store.agent_marker() or _git_user_name() or "user"
+    this (store.agent_marker), else the store's git user, as `user_author`.
+    A reader that differs from it was set by hand."""
+    return store.agent_marker() or _git_user_name(store_dir) or "user"
+
+
+USER = "@user"          # --author @user: the store's git user.name
+
+
+def user_author(store_dir) -> str:
+    """The person's name: the store's git user.name, else "user". The
+    project's: a project that commits as its agent set its own user.name to
+    the agent's, so an agent that wrote the user's words under `--author
+    "$(git config user.name)"` signed them with its own name (the 0.16.0
+    docs review, 2026-11-13)."""
+    return _git_user_name(store_dir) or "user"
 
 
 def gui_author(store_dir=None) -> str:
@@ -191,7 +205,7 @@ def gui_author(store_dir=None) -> str:
     store's side."""
     if os.environ.get("SYMBION_AUTHOR"):
         return os.environ["SYMBION_AUTHOR"]
-    return _git_user_name(store_dir) or "user"
+    return user_author(store_dir)
 
 
 # ---- name canonicalization at the I/O boundary ----
@@ -257,7 +271,7 @@ def check_target(ctx: Ctx, target) -> dict:
     if not isinstance(t, dict) or not isinstance(t.get("type"), str):
         raise ValueError(f"target is {{type, name}} or TYPE:NAME, not {t!r}")
     if t["type"] not in ctx.input_types:
-        hint = config.uncomment_hint(ctx.store_dir, t["type"])
+        hint = config.catalog_hint(ctx.store_dir, t["type"])
         raise ValueError(f"unknown target type {t['type']!r} (choose from "
                          f"{', '.join(sorted(ctx.input_types))})"
                          + kind_as_type(t["type"], ctx.kinds, "target")
@@ -929,6 +943,9 @@ def add_fields(ctx: Ctx, fields) -> list:
     for i, f in enumerate(fields, 1):
         if not (f.get("author") or "").strip():
             raise ValueError(f"{_entry(i, len(fields))}author is required")
+    # A --from-json row's own `"author": "@user"`; the flag's resolves in the CLI.
+    fields = [{**f, "author": user_author(ctx.store_dir)} if f.get("author") == USER else f
+              for f in fields]
     return store.add_many(ctx.store_dir, fields, target_types=ctx.target_types,
                           canonicalize=lambda rows: _stamped(ctx, canonicalize_rows(ctx, rows)),
                           refuse_twins=True)
@@ -975,7 +992,7 @@ def kind_losses(n: store.Note, kind: str, spec) -> list[str]:
 def supersede(ctx: Ctx, note_id: str, *, author: str, append_body: str | None = None,
               add_refs=None, rm_refs=None, prepend_body: str | None = None,
               add_measurements=None, rm_measurements=None, external: bool = False,
-              replace_body=None, options_seen=None, **fields) -> store.Note:
+              replace_body=None, options_seen=None, drop_added=False, **fields) -> store.Note:
     """Target, provenance and target_blob are INHERITED from the superseded row
     and never re-resolved (a tag added later is no re-reading of the file), so
     an edit that names no target needs no canonicalization -- a departed
@@ -1006,7 +1023,8 @@ def supersede(ctx: Ctx, note_id: str, *, author: str, append_body: str | None = 
 
     `refs` replaces the entry's refs; `add_refs` and `rm_refs` edit them.
     `options_seen`: the `options` given apply only while the tip's are
-    still these (store's `_supersede_unlocked`)."""
+    still these (store's `_supersede_unlocked`). `drop_added` lets a whole
+    new `body` drop the sections added below the tip's text."""
     for key in ("provenance", "target_blob"):
         if key in fields:
             raise ValueError(
@@ -1051,7 +1069,7 @@ def supersede(ctx: Ctx, note_id: str, *, author: str, append_body: str | None = 
                            replace_body=replace_body,
                            add_measurements=add_measurements, rm_measurements=rm_measurements,
                            canonicalize=canonicalize, options_seen=options_seen,
-                           target_types=ctx.target_types, **fields)
+                           drop_added=drop_added, target_types=ctx.target_types, **fields)
 
 
 def seed(ctx: Ctx, arc_id: str, target_type: str, names=None, *, author: str,
@@ -1128,7 +1146,7 @@ def own_rows(ctx: Ctx, author: str | None = None):
     with `author` (`commit --author`), that author's rows no agent session wrote
     as well. In their place, a session that ran the summary's `--author NAME
     now` after its own writes left them, named as another session's (2026-11-23)."""
-    mine = store.own_rows(ctx.store_dir, author_default())
+    mine = store.own_rows(ctx.store_dir, author_default(ctx.store_dir))
     if author:
         theirs = store.own_rows(ctx.store_dir, author, sessionless=True)
         return lambda r: mine(r) or theirs(r)
@@ -1226,7 +1244,7 @@ def commit(ctx: Ctx, message: str, *, author: str | None = None,
     named = bool(author) or (not everyone and elsewhere(ctx))
     docs = docs_named(ctx, keep) if named else []
     ok = store.commit(ctx.store_dir, message, ctx.cfg, keep=keep, files=not named,
-                      wrap=(author or author_default()) if wrap else None,
+                      wrap=(author or author_default(ctx.store_dir)) if wrap else None,
                       paths=docs, edits=() if author else docs_brought(ctx, docs))
     gitref.set_upstream(ctx.store_dir)
     return ok

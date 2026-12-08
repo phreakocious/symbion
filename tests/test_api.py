@@ -1385,7 +1385,7 @@ def test_every_api_write_refuses_when_read_only(tmp_path, monkeypatch):
              "check_target", "docs_brought", "docs_named", "elsewhere", "fields_from_row", "free_doc_name", "gui_author",
              "harvest_hashtags", "harvest_kind", "kind_as_type", "kind_losses", "known_files",
              "no_arc", "object_path", "own_rows", "resolve", "seed_names",
-             "rewritten_words", "shell_author", "verdict_state", "why_unverifiable"}
+             "rewritten_words", "shell_author", "user_author", "verdict_state", "why_unverifiable"}
     public = {n for n, f in vars(api).items() if callable(f) and not n.startswith("_")
               and getattr(f, "__module__", None) == "symbion.api"}
     assert public == WRITES | READS, f"classify: {sorted(public ^ (WRITES | READS))}"

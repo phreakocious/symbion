@@ -441,6 +441,28 @@ async def test_a_write_on_an_entry_about_the_arc_lights_nothing(user: User, ctx_
     assert _stale(user) == []
 
 
+async def test_a_tick_whose_read_windows_refuses_waits_for_the_next(user: User, ctx_with_notes,
+                                                                    monkeypatch):
+    """Windows refuses to open a file a write is replacing: the tick's read
+    raised PermissionError from its thread, logged as an error (a Windows
+    run, 2026-12-08). The tick skips; the next one reads. The fixture fails
+    a test on any error logged."""
+    from symbion.gui import chrome
+    monkeypatch.setattr(chrome, "_GIT_EVERY", 0.05)
+    real, armed, calls = chrome.git_state, [], []
+
+    def git_state(*a):
+        if armed:                                   # the page's own first read passes
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError(13, "in use")
+        return real(*a)
+    monkeypatch.setattr(chrome, "git_state", git_state)
+    await user.open("/notes")
+    armed.append(1)
+    await _until(lambda: len(calls) >= 3)
+
+
 async def test_a_tick_that_reads_between_the_pages_write_and_its_mark_lights_nothing(
         user: User, ctx_with_notes, monkeypatch):
     """A tick reads the store in a thread while the page's own write runs on
@@ -566,7 +588,7 @@ async def test_the_commit_button_commits_only_its_authors_rows(user: User, ctx_w
     (button,) = user.find(marker="commit-button").elements
     assert "1" in [e.text for e in button.default_slot.children]
     user.find(marker="commit-button").click()
-    await user.should_see("committed: entries ada 1", retries=40)
+    await user.should_see("committed: entries 1 by ada", retries=40)
     assert [r["author"] for r in store.pending_rows(tmp_path)] == ["sam"]
 
 
@@ -693,7 +715,8 @@ async def test_shift_enter_adds_a_note_and_keeps_the_composer_open(
     user.find(marker="new-note").click()
     body = user.find(marker="note-body")
     for text in ("first of two", "second of two"):
-        body.type(text).trigger("keydown.shift.enter.exact.prevent")
+        body.type(text)
+        user.find(marker="composer").trigger("keydown.capture.shift.enter.exact.prevent")
         assert user.notify.contains("added")
     assert {"first of two", "second of two"} <= \
         {n.body for n in store.load(ctx_with_notes.store_dir)}
@@ -707,6 +730,39 @@ async def test_shift_enter_adds_a_note_and_keeps_the_composer_open(
             break
         await asyncio.sleep(0.02)
     assert reloads == [1]
+
+
+async def test_the_composer_keys_work_from_its_header_too(user: User, ctx_with_notes):
+    """⌘/Ctrl Enter and Shift Enter worked in the body alone: from the
+    target, refs or tags field they did nothing (the user, 2026-12-01). The
+    header and the box under it each take the keys; the fixture runs no
+    client JS, so the capture and the emit's tick are checked in a browser.
+    Shift Enter first: ⌘ Enter reloads the page, and the composer goes with
+    it (the test passed only while the reload had not landed)."""
+    bodies = lambda: {n.body for n in store.load(ctx_with_notes.store_dir)}   # noqa: E731
+    await user.open("/notes")
+    user.find(marker="new-note").click()
+    user.find(marker="note-body").type("from the header")
+    user.find(marker="composer-head").trigger("keydown.capture.shift.enter.exact.prevent")
+    assert user.notify.contains("added")
+    assert "from the header" in bodies()
+    user.find(marker="note-body").type("another from the header")
+    user.find(marker="composer-head").trigger("keydown.capture.meta.enter")
+    await _until(lambda: "another from the header" in bodies())
+
+
+async def test_the_composer_expands_to_the_window_and_back(user: User, ctx_with_notes):
+    """The user, 2026-12-01: the dialogs' text fields were small for a long
+    entry. The expand button maximizes the dialog; pressed again, it shrinks."""
+    from nicegui import ui
+    await user.open("/notes")
+    user.find(marker="new-note").click()
+    (dialog,) = user.find(ui.dialog).elements
+    card = next(c for c in dialog.default_slot.children if "sb-new-card" in c.classes)
+    user.find(marker="dialog-grow").click()
+    assert "maximized" in dialog.props and "sb-big" in card.classes
+    user.find(marker="dialog-grow").click()
+    assert "maximized" not in dialog.props and "sb-big" not in card.classes
 
 
 async def test_a_cited_tail_opens_its_row(user: User, ctx_with_notes):
@@ -1078,6 +1134,46 @@ def _board_ids(user: User) -> dict[str, list[str]]:
     return out
 
 
+def _listed(user: User) -> set[str]:
+    return {e.props["data-id"] for e in user.find(marker="note-row").elements}
+
+
+async def test_a_retired_note_or_record_leaves_the_boards_and_all_entries(user: User, repo,
+                                                                         tmp_path):
+    """A committed entry nobody wants to see had no way out of the GUI:
+    `retired` took a plain note out of `context` and nothing more (the user,
+    2026-12-08). A retired note or record leaves the Summary's boards and All
+    entries, which name how many and link them; its tag or its id, pasted in
+    the search too, still lists it. On a status kind the tag is a resolve's outcome, and hides nothing."""
+    ctx = api.resolve(str(tmp_path))
+
+    def add(**f):
+        return api.add(ctx, {"target": {"type": "item", "name": "w"}, **f}, author="ada").id
+    kept = add(kind="check", checked="run kept", result="ok")
+    gone = add(kind="check", checked="run gone", result="ok", tags=["retired"])
+    note = add(kind="note", body="a note nobody wants", tags=["retired"])
+    idea = add(kind="idea", body="a rejected idea")
+    api.supersede(ctx, idea, author="ada", status="resolved", tags=["retired"])
+    build_page(ctx, author="ada")
+    await user.open("/")
+    assert _board_ids(user)["recent check"] == [kept]
+    await user.open("/notes")
+    assert _listed(user) == {kept, idea}
+    (link,) = user.find(marker="retired-hidden").elements
+    assert (link.text, link.props["href"]) == ("2 retired entries not listed", "/notes?tag=retired")
+    await user.open("/notes?tag=retired")
+    assert _listed(user) == {gone, note, idea}
+    await user.should_not_see(marker="retired-hidden")
+    await user.open(f"/notes?id={note[-10:]}")
+    assert _listed(user) == {note}
+    await user.open(f"/notes?q={note[-10:]}")            # a pasted id is its id
+    assert _listed(user) == {note}
+    await user.open("/notes?q=nobody")                    # its words are not
+    await user.should_not_see(marker="note-row")
+    (link,) = user.find(marker="retired-hidden").elements
+    assert link.text == "1 retired entry not listed"
+
+
 async def test_the_summary_leads_with_what_waits_on_the_person(user: User, ctx_with_notes):
     """`waits` counts every open row another writer wrote last, which for the
     person is every agent's own task and parked idea. The person's page asks
@@ -1244,6 +1340,20 @@ async def test_an_answer_typed_outlives_a_reload(user: User, ctx_with_notes):
     await _reloaded(user)
     await see(user, "answer-field")
     assert part(user, "answer-field").value == "8080"
+
+
+async def test_a_second_answer_before_the_reload_writes_nothing(user: User, ctx_with_notes,
+                                                                tmp_path):
+    """The person's answer landed twice in one second (2026-12-04): a card
+    takes answers until its write's reload redraws it, so a double click
+    wrote two versions. A card sends one answer."""
+    q = _q(ctx_with_notes, "which port?")
+    await user.open("/")
+    field = part(user, "answer-field")
+    field.type("8080").trigger("keydown.enter")
+    field.trigger("keydown.enter")
+    await asyncio.sleep(0.1)
+    assert _head(tmp_path, q).body.count("8080") == 1
 
 
 async def test_an_answer_sent_is_not_typed_again_at_its_next_turn(user: User, ctx_with_notes):
@@ -3782,7 +3892,8 @@ async def test_the_undo_button_asks_with_what_it_takes_back(user: User, repo, tm
     await user.should_not_see(marker="undo-button")       # one level
 
     user.find(marker="new-note").click()
-    user.find(marker="note-body").type("wrong store").trigger("keydown.meta.enter")
+    user.find(marker="note-body").type("wrong store")
+    user.find(marker="composer").trigger("keydown.capture.meta.enter")
     await user.should_see(marker="undo-button", retries=40)
     nid = next(r.id for r in store.load(tmp_path) if r.body == "wrong store")
     user.find(marker="undo-button").click()

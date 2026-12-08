@@ -460,7 +460,7 @@ def build_page(ctx, *, author: str) -> None:
         rd = reading(ctx)
         side, loaded, by_id = rd
         heads = S.heads(loaded)
-        newest = S.newest_first(heads)
+        newest = [n for n in S.newest_first(heads) if not summ.retired(n)]
         # What `summary` puts first for an agent, for the person: what waits
         # on them, the last session's handoff, what is due. Each row shows
         # once, as there: the boards below leave these out and count them.
@@ -599,6 +599,7 @@ def build_page(ctx, *, author: str) -> None:
             rows = [n for n in S.query(heads, **kwargs) if n.id in tips]
         else:
             rows = S.query(heads, **kwargs)
+        tips = set()
         if q:
             # An id is not text the pattern reads: a pasted one joins the
             # hits, and a superseded one brings its current row.
@@ -606,6 +607,14 @@ def build_page(ctx, *, author: str) -> None:
             tips = {tip(n.id) for n in every if filters.id_hit(n.id, q)}
             got = {n.id for n in rows}
             rows += [n for n in rest if n.id not in got and n.id in tips]
+        # A retired note or record is listed only by its tag or its id, a
+        # pasted one included.
+        hid = 0
+        if kwargs.get("tag") != "retired" and not old:
+            left = [n for n in rows if not summ.retired(n) or n.id in tips]
+            hid, rows = len(rows) - len(left), left
+            if q:
+                rest = [n for n in rest if not summ.retired(n) or n.id in tips]
         rows = S.newest_first(rows)
         git_head = gitref.head_sha(ctx.cfg)
         # One entry's page names the entry: its title and tab read `id=…`,
@@ -648,6 +657,10 @@ def build_page(ctx, *, author: str) -> None:
             elif not one:
                 ui.label(summ._count(len(rows), "entry") + cut).classes("sb-subtitle") \
                     .mark("result-count")
+            if hid:
+                ui.link(f"{summ._count(hid, 'retired entry')} not listed",
+                        filters.href(**{**base, "tag": "retired"})) \
+                    .classes("sb-board-aside").mark("retired-hidden")
             if base:
                 # Each filter a chip whose × takes off that one: "clear filters"
                 # took all of them at once (the GUI review, 2026-11-07).

@@ -21,9 +21,9 @@ from .. import store as S
 from .. import summary as summ
 from . import servers
 from .filters import href
-from .notes import (FILE_MD_EXTRAS, add_form, ago, demo_says, fenced, heading, kind_class,
-                    peek_entry, reading, render_note, say_after_reload, short_id, show_said,
-                    undo_dialog, viewer, discard_dialog)
+from .notes import (FILE_MD_EXTRAS, add_form, ago, demo_says, fenced, grow_button, heading,
+                    kind_class, peek_entry, reading, render_note, say_after_reload, short_id,
+                    show_said, undo_dialog, viewer, discard_dialog)
 from .theme import (DARK_CSS, FONTS_HTML, LOGO_SVG, NARROW, kind_css, quasar_colors,
                     root_vars_css)
 
@@ -1170,11 +1170,12 @@ def _new_note_button(ctx, author: str, target_type, target_name, arc_id,
 
     def build():
         added = []                  # by Shift Enter: the page shows them on close
-        with slot, ui.dialog() as dialog, ui.card().classes("bg-panel sb-new-card"):
+        with slot, ui.dialog() as dialog, ui.card().classes("bg-panel sb-new-card") as card:
             made["form"] = add_form(ctx, target_type, target_name,
                                     lambda: ui.navigate.reload(), author=author,
                                     arc_id=arc_id, another=lambda: added.append(1),
-                                    start_kind=kind, close=dialog.close)
+                                    start_kind=kind, close=dialog.close,
+                                    grow=lambda: grow_button(dialog, card))
             if draft := app.storage.tab.get(_DRAFT):     # in `slot`: the tab is the page's
                 made["form"].restore(draft)
 
@@ -1671,7 +1672,12 @@ def _git_buttons(ctx, author: str, heads, on_stale) -> None:
 
     async def tick():
         began = writes[0]
-        state = await run.io_bound(read)      # git, off the event loop
+        try:
+            state = await run.io_bound(read)  # git, off the event loop
+        except PermissionError:
+            # Windows: a write was replacing a file the read opened
+            # (2026-12-08). The next tick reads it.
+            return
         if writes[0] != began:                # the page's own write ran during the read
             return
         if state[:6] != shown[0][:6]:

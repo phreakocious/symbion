@@ -502,7 +502,21 @@ def test_a_store_owner_is_none_unless_the_project_names_that_store(repo, tmp_pat
 
 
 
-def test_uncomment_hint_is_none_with_no_commented_line(tmp_store):
+def test_catalog_hint_is_none_with_no_commented_line(tmp_store):
     """Only a found line was tested: a hint naming no line passed (2026-11-19)."""
     (tmp_store / "symbion.toml").write_text('[catalogs]\nfile = "git ls-files"\n# tool = "x"\n')
-    assert config.uncomment_hint(tmp_store, "file") is None
+    assert config.catalog_hint(tmp_store, "file") is None
+    assert config.catalog_hint(tmp_store, "host") is None
+
+
+def test_catalog_hint_gives_the_file_lines_a_toml_lacks(tmp_store):
+    """A toml written by hand, with catalogs of its own and no `file` line,
+    refused `file:` with no word of how to declare it (2026-12-06). A store
+    over several repos has a type per repo instead: no `file` hint there."""
+    p = tmp_store / "symbion.toml"
+    p.write_text('[catalogs]\nwidget = "x"\n')
+    assert config.catalog_hint(tmp_store, "file") == (
+        f'for notes on files, add `file = "{config.FILE_CATALOG}"` under [catalogs] in {p}, '
+        'and `file = "git"` under [renames]')
+    p.write_text('[repos]\napp = "../app"\n[catalogs]\nwidget = "x"\n')
+    assert config.catalog_hint(tmp_store, "file") is None
