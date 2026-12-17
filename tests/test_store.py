@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -1435,6 +1436,39 @@ def test_a_replace_windows_refuses_is_tried_again(tmp_path, monkeypatch):
         store._replace_atomically(f, "newer\n")
     assert (f.read_text(), len(tries)) == ("new\n", len(store._REPLACE_WAITS))
     assert not list(tmp_path.glob(".tmp.*"))
+
+
+def test_a_read_windows_refuses_is_tried_again(tmp_path, monkeypatch):
+    """Windows refuses an open while another process replaces the file: a
+    page build's read of arcs.jsonl raised Errno 13 under an agent's writes
+    (2026-12-08). There the store's read is tried again as the replace is; a
+    refusal that outlasts the waits is raised. Elsewhere it raises at once."""
+    f = tmp_path / "x"
+    f.write_text("text\n")
+    real, tries = Path.read_text, []
+
+    def refusing(n):
+        def read_text(self, *a, **k):
+            tries.append(self)
+            if len(tries) <= n:
+                raise PermissionError(13, "in use")
+            return real(self, *a, **k)
+        return read_text
+    monkeypatch.setattr(store, "sleep", lambda s: None)
+    monkeypatch.setattr(store, "_READ_WAITS", store._REPLACE_WAITS)        # as on Windows
+    monkeypatch.setattr(Path, "read_text", refusing(2))
+    assert (store._read_utf8(f), len(tries)) == ("text\n", 3)
+    tries.clear()
+    monkeypatch.setattr(Path, "read_text", refusing(99))
+    with pytest.raises(PermissionError):
+        store._read_utf8(f)
+    assert len(tries) == len(store._REPLACE_WAITS)
+    # Elsewhere a refusal is a mode bit: it raises at once, not after 0.9 s
+    tries.clear()
+    monkeypatch.setattr(store, "_READ_WAITS", (None,))
+    with pytest.raises(PermissionError):
+        store._read_utf8(f)
+    assert len(tries) == 1
 
 
 def test_a_row_written_with_evidence_loads_and_drops_it(tmp_path):

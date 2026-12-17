@@ -326,7 +326,7 @@ async def test_the_pages_own_moves_light_nothing(user: User, ctx_with_notes, mon
     part(user, "note-resolve", card=box).click()                # the tick
     user.find(marker="arc-edit").click()                        # the form opens
     user.find(marker="arc-phases").elements.pop().set_value("todo, doing, review")
-    user.find(marker="arc-phases-save").click()                 # the phases editor
+    user.find(marker="arc-save").click()                        # the form's one Save
     await asyncio.sleep(0.4)
     assert store.load_arcs(ctx.store_dir)[0].phases == ("todo", "doing", "review")
     assert store.arc_progress(store.load(ctx.store_dir), act.id)[0] == 1
@@ -341,7 +341,7 @@ async def test_the_arc_pages_describe_and_star_light_nothing(user: User, ctx_wit
     await user.should_see(marker="checklist-row")
     user.find(marker="arc-edit").click()
     user.find(marker="arc-description").elements.pop().set_value("a new line")
-    user.find(marker="arc-describe").click()
+    user.find(marker="arc-save").click()
     (box,) = [c for c in cards(user) if c._props["data-id"] == ids["one"]]
     from _cards import _emit
     _emit(user, box, "star")
@@ -1138,6 +1138,38 @@ def _listed(user: User) -> set[str]:
     return {e.props["data-id"] for e in user.find(marker="note-row").elements}
 
 
+async def test_a_count_that_links_all_entries_leaves_off_what_it_hides(user: User, repo,
+                                                                     tmp_path, monkeypatch):
+    """All entries leaves retired notes off, and the counts that link it
+    still counted them: the sidebar read `note 3` and its page 1 entry, and
+    so did the Tags page, the palette at rest, its tag row and the map's "all
+    N" (audit, 2026-12-16). Under the tag `retired` each counts them all."""
+    from symbion.gui import palette
+    monkeypatch.setitem(build_page.__globals__, "PANEL_ROWS", 1)
+    ctx = _map_store(tmp_path)
+    for body, tags in (("red kept", ["red"]), ("red gone", ["red", "retired"]),
+                       ("other gone", ["retired"])):
+        api.add(ctx, {"kind": "note", "target": {"type": "item", "name": "x"}, "body": body,
+                      "tags": tags}, author="ada")
+    build_page(ctx, author="ada")
+    await user.open("/")
+    assert _nav_n(user.find(marker="kind-note").elements.pop()) == "1"
+    await user.open("/tags")
+    links = {e.props.get("href"): e.text for e in user.find(kind=ui.link).elements}
+    assert (links["/notes?tag=red"], links["/notes?tag=retired"]) == ("#red 1", "#retired 2")
+    rest = {r.get("href"): r for g in palette.rows(ctx, "ada", "") for r in g["rows"]}
+    assert rest["/notes"]["meta"] == "1"
+    tagged = {r.get("href"): r.get("meta") for g in palette.rows(ctx, "ada", "#re")
+              for r in g["rows"]}
+    assert (tagged["/notes?tag=red"], tagged["/notes?tag=retired"]) == ("tag · 1 entry",
+                                                                       "tag · 2 entries")
+    await user.open("/map?by=kind")
+    user.find(marker="map-chart").trigger("componentClick", _map_nodes(user)["note"]["id"])
+    await user.should_see(marker="map-all")
+    (more,) = user.find(marker="map-all").elements
+    assert more.text == "all 1 on their page", more.text
+
+
 async def test_a_retired_note_or_record_leaves_the_boards_and_all_entries(user: User, repo,
                                                                          tmp_path):
     """A committed entry nobody wants to see had no way out of the GUI:
@@ -1170,8 +1202,16 @@ async def test_a_retired_note_or_record_leaves_the_boards_and_all_entries(user: 
     assert _listed(user) == {note}
     await user.open("/notes?q=nobody")                    # its words are not
     await user.should_not_see(marker="note-row")
+    assert _count(user).startswith("0 of 2 entries match"), _count(user)    # nor its count
     (link,) = user.find(marker="retired-hidden").elements
     assert link.text == "1 retired entry not listed"
+    assert link.props["href"] == "/notes?q=nobody&tag=retired", "the page's filters stay"
+    # A URL holds one tag: under another, the link listed retired entries it did
+    # not count, so the count stands alone (audit, 2026-12-16).
+    api.supersede(ctx, note, author="ada", tags=["retired", "red"])
+    await user.open("/notes?tag=red")
+    (said,) = user.find(marker="retired-hidden").elements
+    assert said.text == "1 retired entry not listed" and "href" not in said.props, said.props
 
 
 async def test_the_summary_leads_with_what_waits_on_the_person(user: User, ctx_with_notes):
@@ -1354,6 +1394,28 @@ async def test_a_second_answer_before_the_reload_writes_nothing(user: User, ctx_
     field.trigger("keydown.enter")
     await asyncio.sleep(0.1)
     assert _head(tmp_path, q).body.count("8080") == 1
+
+
+async def test_a_refused_answer_can_be_sent_again(user: User, ctx_with_notes, tmp_path,
+                                                  monkeypatch):
+    """A card sends one answer, and one the store refused is not sent: marked
+    sent before the write, a refusal locked the card (audit, 2026-12-16)."""
+    q = _q(ctx_with_notes, "which port?")
+    real, calls = api.supersede, []
+
+    def once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("the store refuses this")
+        return real(*a, **k)
+    monkeypatch.setattr(api, "supersede", once)
+    await user.open("/")
+    field = part(user, "answer-field")
+    field.type("8080").trigger("keydown.enter")
+    await user.should_see("the store refuses this")
+    field.trigger("keydown.enter")
+    await asyncio.sleep(0.1)
+    assert len(calls) == 2 and _head(tmp_path, q).body.count("8080") == 1
 
 
 async def test_an_answer_sent_is_not_typed_again_at_its_next_turn(user: User, ctx_with_notes):
@@ -2151,7 +2213,7 @@ async def test_an_arc_names_its_scope_unless_it_is_mixed(user: User, repo, tmp_p
 
 async def test_an_arc_page_unarchives_and_describes_its_arc(user: User, repo, tmp_path):
     """The user, 2026-10-30: Unarchive where Archive sits, and a description
-    field with Save beside rename."""
+    field with Save beside rename (one Save for the form since 2026-12-15)."""
     ctx = api.resolve(str(tmp_path))
     aid = api.create_arc(ctx, "Old", "first", "mixed", author="ada").id
     api.archive_arc(ctx, aid, author="user")
@@ -2161,7 +2223,7 @@ async def test_an_arc_page_unarchives_and_describes_its_arc(user: User, repo, tm
     await user.should_see(marker="arc-archive")
     assert not store.load_arcs(tmp_path)[0].archived
     user.find(marker="arc-description").clear().type("second")
-    user.find(marker="arc-describe").click()
+    user.find(marker="arc-save").click()
     await user.should_see(marker="arc-archive")
     assert store.load_arcs(tmp_path)[0].description == "second"
 
@@ -2176,9 +2238,9 @@ async def test_an_arc_page_opens_on_its_boxes_with_its_form_behind_edit_arc(user
     build_page(ctx, author="ada")
     await user.open(f"/arc?id={aid}")
     await user.should_see(marker="arc-edit")
-    await user.should_not_see(marker="arc-rename")
+    await user.should_not_see(marker="arc-save")
     user.find(marker="arc-edit").click()
-    await user.should_see(marker="arc-rename")
+    await user.should_see(marker="arc-save")
     (archive,) = user.find(marker="arc-archive").elements
     assert "color" not in archive._props, archive._props
 
@@ -2360,6 +2422,25 @@ async def test_a_long_list_says_what_it_did_not_show(user: User, repo, tmp_path,
     await user.open(more.props["href"])
     await user.should_see("entry 0")
     await user.should_not_see(marker="show-all")
+
+
+async def test_a_next_page_whose_rows_left_draws_the_newest(user: User, repo, tmp_path,
+                                                             monkeypatch):
+    """The rows after a `before=` id left the filter between the draw and the
+    click, and the page drew no card under "3–2 shown" (audit, 2026-12-16).
+    With nothing after it, the page starts at the newest."""
+    monkeypatch.setitem(build_page.__globals__, "PAGE_ROWS", 2)
+    ctx = api.resolve(str(tmp_path))
+    ids = [api.add(ctx, {"kind": "task", "target": {"type": "project", "name": None},
+                         "body": f"entry {i}"}, author="ada").id for i in range(4)]
+    build_page(ctx, author="ada")
+    await user.open("/notes?status=open")
+    (nxt,) = user.find(marker="next-page").elements
+    for i in ids[:2]:
+        api.supersede(ctx, i, author="sam", status="resolved")
+    await user.open(nxt.props["href"])
+    assert _count(user) == "2 entries", _count(user)
+    await user.should_see("entry 3")
 
 
 async def test_a_long_list_links_its_next_page(user: User, repo, tmp_path, monkeypatch):
@@ -4286,17 +4367,67 @@ async def test_a_write_a_clone_with_no_user_name_cannot_make_is_told(user: User,
     assert (len(store.load(tmp_path)), len(store.load_arcs(tmp_path))) == before
 
 
-@pytest.mark.parametrize("click, write", [("arc-rename", "rename_arc"), ("arc-archive", "archive_arc"),
-                                          ("arc-describe", "describe_arc")])
-async def test_an_arc_write_the_store_refuses_is_told(user: User, shared, monkeypatch, click, write):
+@pytest.mark.parametrize("field, value, click, write", [
+    ("arc-name", "renamed", "arc-save", "rename_arc"), (None, None, "arc-archive", "archive_arc"),
+    ("arc-description", "other", "arc-save", "describe_arc"),
+    ("arc-phases", "todo, doing", "arc-save", "set_phases")])
+async def test_an_arc_write_the_store_refuses_is_told(user: User, shared, monkeypatch, field,
+                                                      value, click, write):
     def refuse(*a, **k):
         raise ValueError("the store refuses this")
     act = api.create_arc(shared, "camp", "d", "item", author="ada")
     monkeypatch.setattr(api, write, refuse)
     await user.open(f"/arc?id={act.id}")
     user.find(marker="arc-edit").click()
+    if field:                                   # Save writes a field only once it changed
+        user.find(marker=field).elements.pop().set_value(value)
     user.find(marker=click).click()
     await user.should_see("the store refuses this")
+
+
+async def test_one_save_writes_what_changed_and_a_refusal_writes_nothing(user: User, repo,
+                                                                         tmp_path):
+    """A GitHub issue, 2026-12-15: name, description and phases had a Save
+    each. One Save writes the fields changed since the form drew, so another
+    writer's description, written while the form was open, stands; a phases
+    refusal writes the name neither. The field names the id a rename keeps."""
+    ctx = api.resolve(str(tmp_path))
+    aid = api.create_arc(ctx, "camp", "first", "mixed", author="ada").id
+    build_page(ctx, author="ada")
+    await user.open(f"/arc?id={aid}")
+    user.find(marker="arc-edit").click()
+    (name,) = user.find(marker="arc-name").elements
+    assert name._props["hint"] == f"id: {aid} (a rename keeps it)"
+    api.describe_arc(ctx, aid, "theirs", author="sam")
+    name.set_value("Field kit")
+    user.find(marker="arc-phases").elements.pop().set_value("todo, Done")
+    user.find(marker="arc-save").click()
+    await user.should_see("reserved")
+    (a,) = store.load_arcs(tmp_path)
+    assert (a.name, a.description, tuple(a.phases or ())) == ("camp", "theirs", ())
+    user.find(marker="arc-phases").elements.pop().set_value("todo, doing")
+    user.find(marker="arc-save").click()
+    (a,) = store.load_arcs(tmp_path)
+    assert (a.id, a.name, a.description, a.phases) == (aid, "Field kit", "theirs",
+                                                       ("todo", "doing"))
+
+
+async def test_a_save_keeps_the_phases_another_wrote_while_the_form_was_open(user: User, repo,
+                                                                            tmp_path):
+    """The form writes only the fields changed since it drew: writing the
+    phases unchanged put back the ones it drew over another writer's (audit,
+    2026-12-16)."""
+    ctx = api.resolve(str(tmp_path))
+    aid = api.create_arc(ctx, "camp", "first", "mixed", author="ada").id
+    api.set_phases(ctx, aid, ["todo", "doing"], author="ada")
+    build_page(ctx, author="ada")
+    await user.open(f"/arc?id={aid}")
+    user.find(marker="arc-edit").click()
+    api.set_phases(ctx, aid, ["todo", "doing", "review"], author="sam")
+    user.find(marker="arc-description").elements.pop().set_value("mine")
+    user.find(marker="arc-save").click()
+    (a,) = store.load_arcs(tmp_path)
+    assert (a.description, a.phases) == ("mine", ("todo", "doing", "review"))
 
 
 @pytest.mark.parametrize("is_shared", [True, False], ids=["shared", "unshared"])

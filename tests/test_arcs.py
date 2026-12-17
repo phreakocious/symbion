@@ -65,6 +65,24 @@ def test_slugify_bounds_hold_past_the_collision_suffix(tmp_path):
         assert len(id_) <= 48, f"{id_!r} exceeds the 48-char bound"
 
 
+def test_slugify_cuts_a_long_name_at_a_word(tmp_path):
+    """A cut at 48 chars mid-word left half a word in the id; it now
+    ends at the last whole word, and a collision suffix leaves no
+    `--` and no half word before it."""
+    name = "Garden shed: roof, gutters, paint, shelving, tool storage"
+    ids = [store.create_arc(tmp_path, name, "", "item").id for _ in range(2)]
+    assert ids == ["garden-shed-roof-gutters-paint-shelving-tool",
+                   "garden-shed-roof-gutters-paint-shelving-tool-2"]
+    # a 47-char base, which the suffix cuts: at a word too (audit, 2026-12-16)
+    ids = [store.create_arc(tmp_path, "Garden shed: roof, gutters, paint, shelving, toolbox",
+                            "", "item").id for _ in range(2)]
+    assert ids == ["garden-shed-roof-gutters-paint-shelving-toolbox",
+                   "garden-shed-roof-gutters-paint-shelving-2"]
+    assert store._cut_slug("a" * 60, 48) == "a" * 48
+    assert store._cut_slug("a" * 46 + "-bc", 46) == "a" * 46
+    assert store._cut_slug("ab-" + "c" * 50, 48 - 2) == "ab"
+
+
 def test_mint_unique_retries_until_distinct(tmp_path):
     """A scripted id source, not a pinned clock.
 

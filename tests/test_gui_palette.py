@@ -91,6 +91,27 @@ def test_a_word_finds_places_then_entries_open_first_then_the_whole_search(repo,
     assert g["entries here"]["aside"] == "open first"
 
 
+def test_the_count_that_links_the_search_leaves_retired_entries_out_as_it_does(repo, tmp_path):
+    """/notes?q= lists no retired note and names their count apart, so the
+    palette's "All N entries here" and another store's count leave them out
+    too: they read one more than the page they link (2026-12-08)."""
+    ctx = api.resolve(str(tmp_path))
+    _add(ctx, "note", "release kept")
+    old = _add(ctx, "note", "release retired", tags=["retired"])
+    far = tmp_path / "far-notes"
+    store.ensure_store(far)
+    fctx = api.resolve(str(far))
+    _add(fctx, "note", "release far")
+    _add(fctx, "note", "release far, retired", tags=["retired"])
+    _serving(far, "http://127.0.0.1:20001/")
+    g = _groups(ctx, "release")
+    assert g["entries here"]["rows"][-1]["text"] == "All 1 entry here that says “release”"
+    assert old not in [r.get("peek") for r in g["entries here"]["rows"]]
+    assert g["other stores"]["rows"][0]["meta"] == "1 entry"
+    assert [r["peek"] for r in _groups(ctx, old)["entries by id"]["rows"]] == [old], \
+        "its id still finds it"
+
+
 def test_a_type_and_a_colon_lists_that_types_targets_by_the_words_after_it(repo, tmp_path):
     """Every item's `item:NAME` holds `item:`: the two most named were all
     it showed."""

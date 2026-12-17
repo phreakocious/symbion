@@ -202,12 +202,14 @@ def _state(n, state, successor=None) -> tuple[str, str]:
 
 
 def _head(n, *, status, state, due, subject, head, width, gui, since=None,
-          successor=None, side=None, phase=None, arc=None) -> tuple[Text, int]:
+          successor=None, side=None, phase=None, arc=None, hit=None) -> tuple[Text, int]:
     """The row's first line, and the column its target starts at. With a
     `width`, a line too long for it gives up the refs count first, then the
     end of its tags, then the end of its target. With `gui`, a running
     serve's URL, the id opens the row's page there. `side` is another
-    side's, for a line that names no author."""
+    side's, for a line that names no author. `hit`, a ref `list --grep`
+    matched, is named in place of the count: a count showed no match, and
+    the row read as a false hit (audit, 2026-12-16)."""
     faded = status == "resolved" or head is not None
     ink = (lambda c: FADED) if faded else (lambda c: c)
     # The link on the id's span only: a Text's own style reaches every span
@@ -249,13 +251,17 @@ def _head(n, *, status, state, due, subject, head, width, gui, since=None,
     tags = Text("  " + " ".join(f"#{t}" for t in n.tags), ink(META)) if n.tags else Text()
     refs = Text()
     if n.refs and width is not None:     # the full view lists them on a line of their own
-        refs = Text("  " + summ._count(len(n.refs), "ref"), ink(META))
+        refs = Text("  " + (summ.ref_label(hit) + (f" +{summ._count(len(n.refs) - 1, 'ref')}"
+                                                   if len(n.refs) > 1 else "")
+                            if hit else summ._count(len(n.refs), "ref")), ink(META))
     tail = tags + refs
     if width is not None:
         # the arc label gives way before the target is cut
         if target.cell_len > width - indent - (post + where + after).cell_len:
             where = Text()
         room = width - indent - (post + where + after).cell_len
+        if target.cell_len + tail.cell_len > room and hit is not None:     # the name: the count
+            tail = tags + Text("  " + summ._count(len(n.refs), "ref"), ink(META))
         if target.cell_len + tail.cell_len > room:
             tail = tags
         if target.cell_len + tail.cell_len > room:
@@ -340,9 +346,11 @@ def print_note(n, *, status, state, due, subject, head, full, gui=None, since=No
     its column on a phased one; `last` summary.at_seams'."""
     con = Console(highlight=False, markup=False, emoji=False, theme=MARKDOWN)
     width = None if full else con.width
+    hit = next((r for r in n.refs if grep.search(summ.ref_text(r))), None) \
+        if grep is not None else None
     line, indent = _head(n, status=status, state=state, due=due, subject=subject,
                          head=head, width=width, gui=gui, since=since, successor=successor,
-                         side=None if full else side, phase=phase, arc=arc)
+                         side=None if full else side, phase=phase, arc=arc, hit=hit)
     if not full:
         con.print(_fitted(line), no_wrap=True, overflow="ellipsis", crop=True)
         teaser = _teaser(n, status == "resolved" or head is not None, indent, width, grep, by_id)

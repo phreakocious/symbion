@@ -389,7 +389,6 @@ _NON_WRITERS = {
     "commit",            # writes git, not a note
     "own_rows",          # a read: which pending rows `commit` would take
     "docs_named",        # a read: which docs/ files those rows name
-    "docs_brought",      # a read: which of them this session brought in
     "elsewhere",         # a read: whether the cwd stands outside the store's project
     "push",              # ditto
     "pull",              # writes git, and moves no row's author
@@ -1382,7 +1381,7 @@ def test_every_api_write_refuses_when_read_only(tmp_path, monkeypatch):
     READS = {"Ctx", "Pulled", "Synced", "add_fields", "as_dropped", "as_object", "author_default",
              "canonicalize_names", "canonicalize_rows", "check_arc", "check_arc_targets",
              "check_measurements", "check_name", "check_options", "check_refs",
-             "check_target", "docs_brought", "docs_named", "elsewhere", "fields_from_row", "free_doc_name", "gui_author",
+             "check_target", "docs_named", "elsewhere", "fields_from_row", "free_doc_name", "gui_author",
              "harvest_hashtags", "harvest_kind", "kind_as_type", "kind_losses", "known_files",
              "no_arc", "object_path", "own_rows", "resolve", "seed_names",
              "rewritten_words", "shell_author", "user_author", "verdict_state", "why_unverifiable"}

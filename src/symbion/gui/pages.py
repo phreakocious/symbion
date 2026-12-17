@@ -3,6 +3,7 @@ snapshot, so a page is stale only in the browser and any navigation fixes it."""
 from __future__ import annotations
 
 import os
+from collections import Counter
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -636,9 +637,10 @@ def build_page(ctx, *, author: str) -> None:
             # The demo is public: a page of every row held the loop for all.
             # `before=ID` starts a page after that row: "show all" was the only
             # way past the first page (the unslop review, 2026-11-30).
-            # ponytail: an id no longer in `rows` starts at the newest
+            # ponytail: an id no longer in `rows` starts at the newest, and so
+            # does the last one, which nothing follows now (audit, 2026-12-16)
             before = params.get("before")
-            start = next((i + 1 for i, n in enumerate(rows) if n.id == before), 0)
+            start = next((i + 1 for i, n in enumerate(rows[:-1]) if n.id == before), 0)
             shown = rows if params.get("all") and not S.read_only() \
                 else rows[start:start + _page_rows()]
             # The cut is named at the top, not only in the link at the end.
@@ -658,8 +660,11 @@ def build_page(ctx, *, author: str) -> None:
                 ui.label(summ._count(len(rows), "entry") + cut).classes("sb-subtitle") \
                     .mark("result-count")
             if hid:
-                ui.link(f"{summ._count(hid, 'retired entry')} not listed",
-                        filters.href(**{**base, "tag": "retired"})) \
+                said = f"{summ._count(hid, 'retired entry')} not listed"
+                # A URL holds one tag: under another, `tag=retired` listed
+                # retired entries this page did not count (audit, 2026-12-16).
+                (ui.label(said) if "tag" in base else
+                 ui.link(said, filters.href(**{**base, "tag": "retired"}))) \
                     .classes("sb-board-aside").mark("retired-hidden")
             if base:
                 # Each filter a chip whose × takes off that one: "clear filters"
@@ -745,7 +750,9 @@ def build_page(ctx, *, author: str) -> None:
     @ui.page("/tags")
     def tags_page():
         shell(ctx, author, [("Tags", None)], here="/tags", cards=False)
-        counts = S.tag_counts(S.load(ctx.store_dir))
+        # as each tag's page lists them: a tag only retired entries hold has none
+        counts = dict(Counter(t for n in S.heads(S.load(ctx.store_dir)) for t in n.tags
+                              if summ.listed(n, t)))
         with ui.column().classes("sb-main gap-2"):
             ui.label(f"{len(counts)} in use — near-synonyms are drift, not vocabulary") \
                 .classes("sb-subtitle")
@@ -872,7 +879,9 @@ def build_page(ctx, *, author: str) -> None:
                             .classes("sb-subtitle").mark("map-zoom")
                     else:
                         kind, q = to
-                        ui.link(f"all {len(rows)} on their page",
+                        many = len(rows) if kind == "object" else \
+                            sum(summ.listed(n, q.get("tag")) for n in rows)
+                        ui.link(f"all {many} on their page",
                                 target_href(q["type"], q["name"]) if kind == "object"
                                 else filters.href(**q)).classes("text-body").mark("map-all")
 
@@ -1038,31 +1047,16 @@ def build_page(ctx, *, author: str) -> None:
                 arcs.when_line(header["when"], rd.loaded, a)
 
                 # Shown by Edit arc, and always for an archived arc: Unarchive is in it.
-                with ui.row().classes("items-center gap-2 w-full sb-card").mark("arc-form") as form:
-                    rename = ui.input("rename", value=a.name).props("dense outlined")
-
-                    def _rename():
-                        if demo_says("renames the arc"):
-                            return
-                        if (rename.value or "").strip():
-                            with refusal_shown():
-                                api.rename_arc(ctx, id, rename.value, author=author)
-                                ui.navigate.reload()        # the name is in the top bar
-
-                    ui.button("Save", on_click=_rename).props("flat dense").mark("arc-rename")
+                # items-start: the id hint under the name lowered a centred description
+                with ui.row().classes("items-start gap-2 w-full sb-card").mark("arc-form") as form:
+                    # A rename keeps the id (the design spec), and rows and
+                    # commands use it: a name gone far from it confused (a GitHub issue).
+                    rename = ui.input("name", value=a.name) \
+                        .props(f'dense outlined hint="id: {id} (a rename keeps it)"') \
+                        .mark("arc-name")
                     desc = ui.input("description", value=a.description) \
                         .props("dense outlined").classes("col").style("min-width:160px") \
                         .mark("arc-description")
-
-                    def _describe():
-                        if demo_says("describes the arc"):
-                            return
-                        with refusal_shown():
-                            with own_write(ctx, author):
-                                api.describe_arc(ctx, id, desc.value or "", author=author)
-                            body.refresh()
-
-                    ui.button("Save", on_click=_describe).props("flat dense").mark("arc-describe")
                     ui.space()
 
                     def _archive():
@@ -1116,19 +1110,32 @@ def build_page(ctx, *, author: str) -> None:
                         ph = ui.input("phases, comma-separated", value=", ".join(a.phases or ())) \
                             .props("dense outlined").classes("col").mark("arc-phases")
 
-                        def _phases():
-                            if demo_says("sets the arc's phases"):
+                        def _save():
+                            # One Save for the form, not one a field (a GitHub issue,
+                            # 2026-12-15). It writes only what differs from the values
+                            # drawn, so another writer's edit to a field left alone
+                            # stands. Phases first: set_phases is the write that
+                            # refuses, and a refusal skips the rest.
+                            if demo_says("saves the arc's name, description and phases"):
                                 return
+                            # a name keeps its inner spaces; set_phases refuses an empty one
+                            names = [x.strip() for x in (ph.value or "").split(",")] \
+                                if (ph.value or "").strip() else []
+                            renamed = bool((rename.value or "").strip()) and rename.value != a.name
                             with refusal_shown():
-                                # a name keeps its inner spaces; set_phases refuses an empty one
-                                names = [x.strip() for x in (ph.value or "").split(",")] \
-                                    if (ph.value or "").strip() else []
                                 with own_write(ctx, author):
-                                    api.set_phases(ctx, id, names, author=author)
-                                body.refresh()
+                                    if names != list(a.phases or ()):
+                                        api.set_phases(ctx, id, names, author=author)
+                                    if (desc.value or "") != (a.description or ""):
+                                        api.describe_arc(ctx, id, desc.value or "", author=author)
+                                    if renamed:
+                                        api.rename_arc(ctx, id, rename.value, author=author)
+                                if renamed:
+                                    ui.navigate.reload()        # the name is in the top bar
+                                else:
+                                    body.refresh()
 
-                        ui.button("Save", on_click=_phases).props("flat dense") \
-                            .mark("arc-phases-save")
+                        ui.button("Save", on_click=_save).props("flat dense").mark("arc-save")
                 header["form"], header["archived"] = form, bool(a.archived)
                 form.set_visibility(view["edit"] or header["archived"])
 

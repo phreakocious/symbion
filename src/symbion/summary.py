@@ -70,7 +70,17 @@ def clip(s, n: int) -> str:
     truncation kept doing it (measured 2026-09-20: one head rendered
     its asterisks literal, another ended mid-word). `--body` is documented as markdown, so
     emphasis keeps arriving."""
-    s = _EMPHASIS.sub(lambda m: m.group(2), flatten(s))
+    # shortcut: emphasis is read in a head, not the whole body (an entry of
+    # dozens of amendments cost the summary 0.2 s, 2026-12-10), so a `**` that
+    # opens in view and closes 16n+1000 chars on stays literal.
+    whole = s or ""
+    head = whole[:16 * n + 1000]
+    if len(head) < len(whole) and not whole[len(head)].isspace():
+        # between words: a `*` cut from the word after it read as closing (audit, 2026-12-16)
+        head = re.sub(r"(?<=\s)\S+\Z", "", head)     # `\S+\Z` alone: 82 ms on one long token
+    s = _EMPHASIS.sub(lambda m: m.group(2), flatten(head))
+    if len(s) <= n and len(head) < len(whole):     # the head flattened under n
+        s = _EMPHASIS.sub(lambda m: m.group(2), flatten(whole))
     if len(s) <= n:
         return s
     cut = s.rfind(" ", n // 2, n)      # a word boundary in the back half, else hard
@@ -146,6 +156,11 @@ def clipped_fields(n, by_id) -> dict:
         ("body", n.body)) if v}
 
 
+def ref_text(r) -> str:
+    """A ref as `list --grep` matches it."""
+    return f"{r.type}:{r.name or ''}"
+
+
 def unseen(n, grep, shown, by_id) -> str | None:
     """Under `list --grep`, the first clipped field of `n` that holds a match
     when nothing the listing prints shows one: not the first line's target,
@@ -153,9 +168,9 @@ def unseen(n, grep, shown, by_id) -> str | None:
     listing prints that field as an `excerpt`. A listing that cannot show why
     an entry matched reads as a false hit, and of the entries real patterns
     found, more than half matched only past a clip (2026-11-09). None when a
-    match shows, or lies across two fields. `by_id` is picked's."""
-    head = [n.target.name or "", *(f"{r.type}:{r.name or ''}" for r in n.refs),
-            *(f"#{t}" for t in n.tags)]
+    match shows, or lies across two fields. `by_id` is picked's. A line that
+    cuts the refs shows one that matches (audit, 2026-12-16)."""
+    head = [n.target.name or "", *map(ref_text, n.refs), *(f"#{t}" for t in n.tags)]
     if any(grep.search(t) for t in (*head, *shown)):
         return None
     return next((k for k, v in clipped_fields(n, by_id).items() if grep.search(v)), None)
@@ -437,6 +452,13 @@ def retired(n) -> bool:
     return "retired" in n.tags and not n.spec.status
 
 
+def listed(n, tag=None) -> bool:
+    """All entries, filtered by `tag`, lists `n`: a retired one only under
+    the tag `retired`. A count beside a link to that page counts by it, or
+    it read `note 3` over a page of 1 (audit, 2026-12-16)."""
+    return tag == "retired" or not retired(n)
+
+
 # The empty state is the onboarding surface:
 # it prints while the store holds zero rows and never again, so it is bounded
 # by store state, not by a session the tool does not keep.
@@ -458,6 +480,9 @@ def empty_summary() -> dict:
         "parked_undated": 0,
         "parked_undated_days": None,
         "parked_undated_kinds": [],
+        "prereg_undated": 0,
+        "prereg_undated_days": None,
+        "prereg_undated_kinds": [],
         "arcs": [],
         "arcs_elided": 0,
         "priority": [],
@@ -491,6 +516,7 @@ def empty_summary() -> dict:
         "wrap": None,
         "repos": [],
         "unlisted_repo": None,
+        "handoff_file": None,
         "skill": None,
         "named_store": None,
         "commit_hint": None,
@@ -549,6 +575,28 @@ def unlisted_repo(store_dir, cfg) -> dict | None:
     except config.PointerError:
         return None
     return {"name": root.name, "path": Path(os.path.relpath(root, store_dir)).as_posix()}
+
+
+def handoff_file(cfg, wrap) -> dict | None:
+    """This worktree's NEXT_SESSION.md when it was last changed a week or
+    more before the store's last wrap: such files held items no entry held
+    two months after adoption (2026-12-01, 12-05). A tool that writes
+    one at least weekly leaves it newer. The current worktree's, since a
+    handoff tool keeps one per cwd; none in a [repos] store, whose wrap
+    may come from another repo, nor from outside its worktree: read from
+    another repo, the line said `here` of this one's (audit, 2026-12-16)."""
+    root = cfg.work_root
+    if not wrap or root is None or cfg.repos \
+            or not Path.cwd().resolve().is_relative_to(Path(root).resolve()):
+        return None
+    try:
+        changed = datetime.fromtimestamp((Path(root) / "NEXT_SESSION.md").stat().st_mtime,
+                                         timezone.utc)
+    except OSError:
+        return None
+    at = S.written_at(None, wrap["at"])
+    return {"changed": changed.isoformat(timespec="seconds")} \
+        if changed < at - timedelta(days=7) else None
 
 
 def repos_line(d: dict) -> str:
@@ -617,6 +665,8 @@ def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
     open_counts = {label: len(open_outside_arcs(notes, label, active))
                    for label, k in kinds.items() if k.status and not k.parked}
     undated = [n for n in notes if n.spec.parked and S.read_status(n) == "open" and not n.due]
+    unrun = [n for n in notes if n.spec.status and n.spec.verdict and S.read_status(n) == "open"
+             and not n.due]
     # Each row prints once: in the due block, else the priority block, else
     # the heads. Otherwise priority rows repeat among the heads.
     # The rows that wait on the reader lead, as their own block under their
@@ -762,6 +812,7 @@ def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
         # The last wrap's commit message is the handoff (2026-10-12): what
         # the previous session left for this one, read before its rows.
         "wrap": wrap,
+        "handoff_file": handoff_file(cfg, wrap),
         "repos": repo_rows(cfg),
         "unlisted_repo": unlisted_repo(store_dir, cfg),
         "open": open_counts,
@@ -776,6 +827,13 @@ def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
         "parked_undated_days": max((age_days(n.first_written or n.created_at, _now) for n in undated),
                                    default=None),
         "parked_undated_kinds": sorted({n.kind for n in undated}),
+        # A pending pre-registration with no date shows at no session start
+        # either: one that closes on a count sat pending for over two
+        # months under '+N more open' (2026-12-04).
+        "prereg_undated": len(unrun),
+        "prereg_undated_days": max((age_days(n.first_written or n.created_at, _now)
+                                    for n in unrun), default=None),
+        "prereg_undated_kinds": sorted({n.kind for n in unrun}),
         "arcs": rows[:a_cap],
         "arcs_elided": max(0, len(rows) - a_cap),
         "priority": [digest(n, BODY_CHARS) for n in priority[:p_cap]],
@@ -988,8 +1046,9 @@ def _edit_seams(old: str, new: str, out, who: str, created_at: str):
                                          autojunk=False).get_matching_blocks() if m.size >= 3]
     copy = {i + d: j + d for i, j, size in blocks for d in range(size)}
     moved = {}                                  # offset -> seam; a later one wins
+    ends = [w.end() for w in ow]
     for at, *s in out:
-        k = sum(w.end() <= at for w in ow)      # the first old word that ends below the seam
+        k = bisect_right(ends, at)              # the first old word that ends below the seam
         near = ([nw[copy[k - 1]].end()] if k - 1 in copy else []) \
             + ([nw[copy[k] - 1].end()] if copy.get(k) else [])
         to = next((p for p in near if _at_break(new, p)), None)
@@ -1292,6 +1351,12 @@ def render_summary(d: dict, paint=plain, person: bool = False) -> str:
                 + (f"symbion {d['named_store']} " if d.get("named_store") else "")
                 + f"list --kind {','.join(d['parked_undated_kinds'])} --undated)"
                 if d.get("parked_undated") else "")
+    n = d.get("prereg_undated")
+    in_arcs += (f"; {n} pending pre-registration{'s' if n != 1 else ''} with no due date "
+                f"(oldest {d['prereg_undated_days']}d: "
+                + (f"symbion {d['named_store']} " if d.get("named_store") else "")
+                + f"list --kind {','.join(d['prereg_undated_kinds'])} --undated)"
+                if n else "")
     named = f" {d['named_store']}" if d.get("named_store") else ""
     named += f" (for {d['reader']})" if d.get("reader") else ""
     # Session start's pull said these first: a failed fetch, or what it merged.
@@ -1356,19 +1421,27 @@ def render_summary(d: dict, paint=plain, person: bool = False) -> str:
         out.append("  " + paint(f"+{d['heads_elided']} more open (--full)", "meta"))
     if n := len(d.get("untouched", ())) + d.get("untouched_elided", 0):
         one, shown = n == 1, len(d.get("untouched", ()))
-        park = (f"; park until a date, `symbion supersede ID --kind {d['park_kind']} --due DATE`"
-                if d.get("park_kind") else "")
+        ways = "; ".join([*([f"park until a date, `symbion supersede ID --kind {d['park_kind']} "
+                             f"--due DATE`"] if d.get("park_kind") else []),
+                          "a date to come back to it, `symbion supersede ID --due DATE`",
+                          "or the work, if it still stands"])
+        # An open plan question takes its entries off this list, so the next plan would be a
+        # second question; plans piled up unanswered once (2026-11-04 to 11-12).
+        ways += (". While an earlier plan question is open, add to it (`symbion supersede ID "
+                 "--append`), not a second one")
+        # What the repo and the store settle is the agent's to apply; a call on the work is
+        # the user's (the user's pick, 2026-12-09).
+        settle = ("check it against the repo and the store: resolve it if it is done or a twin, "
+                  "citing what settled it; else ask the user, in a plan: " if one else
+                  "check each listed against the repo and the store: resolve one that is done or "
+                  "a twin, citing what settled it; ask the user about the rest in one plan: ")
         out.append("  " + paint(
             f"{_count(n, 'open entry')} untouched for {UNTOUCHED_DAYS} or more active days "
             f"(days anyone wrote an entry here)"
             f"{f', the oldest {shown} below' if 0 < shown < n else ''}" + ("" if person else
             # Not at the first request: a plan tacked onto an answer about something else went
             # unread, and in a loop plans piled up unanswered (dogfood, 2026-11-04 to 11-12).
-            f": once the user's "
-            f"first task is done, or at the wrap, check {'it' if one else 'each'} against the repo and the store, "
-            f"then suggest a plan: resolve, citing what settled it; a question, for what only "
-            f"the user can decide{park}; a date to come back to it, `symbion supersede ID "
-            f"--due DATE`; or the work, if it still stands"), "warn"))
+            f": once the user's first task is done, or at the wrap, {settle}{ways}"), "warn"))
     for r in d.get("untouched", ()):
         lead = paint(f"untouched {r['active_days']} active days", "meta")
         out.append(f"  {lead} " + _labelled(paint, r))
@@ -1421,6 +1494,12 @@ def render_summary(d: dict, paint=plain, person: bool = False) -> str:
                              for c in changed[:6])
             more = f"; +{len(changed) - 6} more (--json)" if len(changed) > 6 else ""
             out.append("    " + paint(f"since the wrap: {said}{more}", "warn"))
+    if h := d.get("handoff_file"):
+        out.append("  " + paint(
+            f"NEXT_SESSION.md here was last changed {S.shown(h['changed'])[:10]}, a week or "
+            f"more before the last wrap. If the user says no tool writes it now, adoption.md "
+            f"step 7 moves what it holds into entries and retires the file "
+            f"(`symbion skill adoption`)", "warn"))
     # A shared store: what each other side wrote since this side's handoff,
     # with the command that lists it. None of its rows print here.
     for o in d.get("others", ()):

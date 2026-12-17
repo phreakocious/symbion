@@ -59,7 +59,9 @@ Not a goal: changing the habit. Not a goal: carrying every note.
   the id line adds `N new from others: ID, ID`.
 - **The line:** `ID  note: A; note: B; 2 new from others: X, Y  (N lines of notes
   above)`. A held warning's newlines become spaces. No length cap: each note already
-  merges a batch into one line and caps its own list.
+  merges a batch into one line and caps its own list. (2026-12-16: three did not. A
+  past due date, a time ahead of the clock and a new item each warned once per row;
+  each is now one line per batch.)
 - **Verbs:** add, resolve, supersede and arc seed, the ones `_IdsLast` wraps.
 - **A tool that reads notes from a transcript** finds one after an id on the same line,
   not only at a line's start.

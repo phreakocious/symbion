@@ -1307,7 +1307,8 @@ def _sidebar(ctx, author: str, name: str, heads, here: str) -> None:
                 with ui.element("div").classes("sb-nav"):
                     ui.label("records").classes("sb-nav-head")
                     for k in plain:
-                        _kind_item(k, sum(h.kind == k for h in heads), href(kind=k), f"kind-{k}",
+                        _kind_item(k, sum(h.kind == k and summ.listed(h) for h in heads),
+                                   href(kind=k), f"kind-{k}",
                                    ctx.kinds[k])
             _closed(heads)
             _other_stores(ctx)

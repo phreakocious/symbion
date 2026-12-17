@@ -2265,11 +2265,16 @@ async def test_a_card_names_who_raised_it_and_who_wrote_last(user: User, repo, t
     own = store.add(tmp_path, kind="task", target={"type": "item", "name": "x"}, author="ada",
                     body="untouched")
     mine = store.supersede(tmp_path, own.id, author="ada", append_body="my own edit")
+    relayed = store.add(tmp_path, kind="task", target={"type": "item", "name": "x"}, author="ada",
+                        body="relayed")
+    monkeypatch.setenv("CLAUDECODE", "1")     # an agent writes under ada's name: `ada via claude`
+    relayed = store.supersede(tmp_path, relayed.id, author="ada", append_body="an agent's line")
 
     @ui.page("/t")
     def page():
         render_note(ctx, head, lambda: None, author="ada")
         render_note(ctx, mine, lambda: None, author="ada")
+        render_note(ctx, relayed, lambda: None, author="ada")
 
     await user.open("/t")
     await user.should_see("my own edit")
@@ -2281,4 +2286,6 @@ async def test_a_card_names_who_raised_it_and_who_wrote_last(user: User, repo, t
     assert f"written {store.shown(n.created_at)}" in tip, tip
     assert f"changed {store.shown(head.created_at)}" in tip, tip
     assert self_edited["by"]["t"] == "ada" and self_edited["last"] is None
+    # the writer stamp, not the name alone, says another wrote (audit, 2026-12-16)
+    assert by_id[relayed.id]["last"]["t"] == "last by ada via claude", by_id[relayed.id]["last"]
     assert f"written {store.shown(own.created_at)}" in self_edited["sid"]["tip"]

@@ -20,5 +20,7 @@ if [ -n "$CLAUDE_PLUGIN_DATA" ] && [ -n "$CLAUDE_PLUGIN_ROOT" ] && [ -f "$CLAUDE
   symbion_upgrade_deliver "$d"
   exit 0
 fi
-[ -f "$d/gotchas.sh" ] && exec sh "$d/gotchas.sh"
+# Sourced, not run by a second sh: on Windows a process start cost about 15 ms
+# idle and seconds with the CPU saturated (2026-12-15). It ends by exit.
+[ -f "$d/gotchas.sh" ] && . "$d/gotchas.sh"
 exit 0

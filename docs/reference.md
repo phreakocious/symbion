@@ -115,8 +115,8 @@ where two separate adds would store both.
 - **Due dates.** `--due 2026-10-01` (or an ISO datetime) on any status entry. An
   open entry past due or due within 7 days leads the session-start summary
   (`overdue 2d`, `due in 3d`; within a day of a datetime, `due in 3h`, `overdue 40m`), and a parked one from its due date on. `list --overdue` lists those past due, `list --undated` those with no date
-  (the summary counts the parked ones; one of yours, unstarred, prints at no
-  session start), `list
+  (the summary counts the parked ones and the pending pre-registrations, and
+  names this list; a parked one of yours, unstarred, prints at no session start), `list
   --due-by DATE` those due by then, past due included (`--due-by 1d`: by
   tomorrow), resolved ones too: add `--status open` for what is still owed.
   `supersede <id>

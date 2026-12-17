@@ -1121,6 +1121,9 @@ def _text_added(old: str, new: str) -> int:
                if op in ("insert", "replace"))
 
 
+_HEAD_REFS = 3      # refs a list line shows outside --full
+
+
 def _one_stream() -> bool:
     """stdout and stderr are one open file, as Claude Code's shell gives them:
     a line copied to stderr there printed twice. Windows and OpenBSD give a
@@ -1153,17 +1156,19 @@ class _IdsLast:
         self.warnings: list[str] = []
         self.waiting: list = []                  # stderr from the first warning on; (text,) a warning
         self.news: list[str] = []                # `_say_news`'s ids, as tails
+        self.said: list[str] = []                # every note, for `symbion notes`
         sys.stdout, sys.stderr = self.buf, self
 
     def write(self, s):
         self.lines += s.count("\n")
+        self.said.append(s)
         if self.waiting:
             self.waiting.append(s)
             return len(s)
         return self.err.write(s)
 
     def hold(self, text: str) -> None:
-        self.warnings.append(text.replace("\n", " "))
+        self.warnings.append(re.sub(r"\s*\n\s*", " ", text))
         self.waiting.append((text,))
 
     def __getattr__(self, name):                 # the rest of stderr, as it was
@@ -1181,9 +1186,49 @@ class _IdsLast:
             said = "; ".join([*(f"note: {w}" for w in self.warnings),
                               *([f"{len(self.news)} new from others: "
                                  f"{', '.join(self.news[:_NEWS_CAP])}{more}"] if self.news else [])])
+            again = f": `symbion notes` prints {'it' if notes == 1 else 'them'} again" \
+                if notes > 0 and _save_said(text.splitlines()[-1], "".join(self.said)) else ""
             text = text[:-1] + (f"  {said}" if said else "") + \
-                (f"  ({summ._count(notes, 'line')} of notes above)" if notes > 0 else "") + "\n"
+                (f"  ({summ._count(notes, 'line')} of notes above{again})" if notes > 0 else "") \
+                + "\n"
         self.out.write(text)
+
+
+def _save_said(ids: str, text: str) -> bool:
+    """Keep a write's notes for `symbion notes`, under `ids`, its id line: a
+    `2>&1 | tail -1` dropped them, and a write cannot run again without a twin
+    (2026-11-26). Each write's add to the last's: a write in a row replaced
+    the one before (audit, 2026-12-16). False outside an agent session."""
+    mark = _session_mark("said")
+    if mark is None:
+        return False
+    try:
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        with mark.open("a", encoding="utf-8") as f:      # one write: parallel writes append whole
+            f.write(f"notes above {ids}:\n{text}")
+        return True
+    except OSError:
+        return False
+
+
+def _said() -> int:
+    """`notes`: what this agent session's writes printed above their ids
+    since it last ran, each under its id; then it holds none."""
+    mark, text = _session_mark("said"), ""
+    if mark is not None:
+        taken = mark.with_name(f"{mark.name}.{os.getpid()}")
+        try:
+            os.replace(mark, taken)      # a write that lands meanwhile starts a new file
+            text = taken.read_text(encoding="utf-8")
+            taken.unlink()
+        except OSError:
+            pass
+    if not text:
+        print("notes: nothing kept since the last `symbion notes`: a write in an agent session "
+              "keeps its notes when its id line counts lines of notes above it", file=sys.stderr)
+        return 1
+    sys.stdout.write(text)
+    return 0
 
 
 def _gui(store_dir):
@@ -1329,7 +1374,16 @@ def _print_note(n, *, state=None, subject=None, full=True, head=None, gui=None,
     if n.arc_id:
         extra += f" arc={n.arc_id}" + (f" phase={phase}" if phase else "")
     if n.refs:
-        extra += " refs=" + ",".join(summ.ref_label(r) for r in n.refs)
+        # The first few, as the terminal counts them: an entry of many doc refs
+        # ran its line past 1,000 columns, and a cut line lost the id (2026-12-13).
+        # --full, `show` and --json give them all. With no --grep match in
+        # those, the first one past them shows too, or no line showed why the
+        # entry matched (audit, 2026-12-16).
+        refs = n.refs if full else n.refs[:_HEAD_REFS]
+        if grep is not None and not any(grep.search(summ.ref_text(r)) for r in refs):
+            refs = [*refs, *[r for r in n.refs[_HEAD_REFS:] if grep.search(summ.ref_text(r))][:1]]
+        extra += " refs=" + ",".join(summ.ref_label(r) for r in refs) + (
+            f",+{len(n.refs) - len(refs)} more" if len(n.refs) > len(refs) else "")
     if n.tags:
         extra += " " + " ".join(f"#{t}" for t in n.tags)
     print(f"{n.kind:8} {n.target.type}:{tgt}{extra}  {n.id}"
@@ -1826,13 +1880,24 @@ class _Parser(argparse.ArgumentParser):
             # `context --status open` asked list's question of the one-object
             # view (dogfood, 2026-10-15): when every stray flag is list's, the
             # same words under `list --target` are the command.
+            # A body after --append was echoed whole, 700 characters before the
+            # hint that fixes the call (2026-11-24): a long one shows its start.
+            def cut(x):
+                return x if len(x) <= 80 else f"{x[:60]}… ({len(x)} characters)"
             flags = {x for x in extras if x.startswith("-")}
             if flags and flags <= getattr(self, "_list_flags", set()):
+                # A bare target before the flags is the --target it meant: it stayed
+                # in the command after a placeholder (dogfood, 2026-12-16).
+                target, rest = ns.target, extras
+                if not target and (extras[0] == "project" or ":" in extras[0]) \
+                        and not extras[0].startswith("-"):
+                    target, rest = extras[0], extras[1:]
                 hints.append("context lists every entry on one object; `list --target "
-                             f"{shlex.quote(ns.target or 'TYPE:NAME')} "
-                             f"{' '.join(map(shlex.quote, extras))}` filters them")
+                             f"{shlex.quote(target or 'TYPE:NAME')} "
+                             f"{' '.join(shlex.quote(cut(x)) for x in rest)}` filters them")
             hints += self._add_gaps(ns)
-            self.error(f"unrecognized arguments: {' '.join(extras)}"
+            shown = " ".join(map(cut, extras))
+            self.error(f"unrecognized arguments: {shown}"
                        + "".join(f"; {h}" for h in hints))
         return ns, extras
 
@@ -2075,7 +2140,7 @@ def _target_choice(legal, store_dir, kinds=(), parser=None):
     def parse(v):
         t, colon, _ = v.partition(":")
         typed = given = _flag_in(getattr(parser, "_argv", []), "--type")
-        if not colon and t not in legal and parser and given in legal:
+        if t not in legal and parser and given in legal:     # a colon is the name's: `relay: x`
             return f"{given}:{v}"                # _take_target lets the matching --type through
         if not colon and t not in legal and typed not in legal and "file" in legal \
                 and _on_disk(v):
@@ -2104,7 +2169,7 @@ def _take_target(args, verb) -> bool:
     if args.target is None:
         return True
     if args.name or args.type and args.type != args.target.partition(":")[0]:
-        print(f"{verb}: --target or --type/--name, not both", file=sys.stderr)
+        print(_with_kept_body(f"{verb}: --target or --type/--name, not both"), file=sys.stderr)
         return False
     args.type, _, name = args.target.partition(":")
     args.name = name or None
@@ -2331,7 +2396,9 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                          "session's last wrap, else its start; with --side or outside a "
                          "session, the last wrap's commit (a revision counts as written "
                          "when it was)")
-    li.add_argument("--all", action="store_true", help="include superseded entries")
+    li.add_argument("--all", action="store_true",
+                    help="also each entry's earlier versions, a row each, marked superseded "
+                         "with the current version's id; resolved entries show without it")
     li.add_argument("--author", metavar="NAME",
                     help="only entries whose newest version NAME wrote; @user, the store's "
                          "git user.name")
@@ -2377,7 +2444,8 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
     rb.add_argument("--body", default=None,
                     help="the answer (question) or the fate (idea), added after the "
                          "current body; to replace that, `supersede ID --status "
-                         "resolved --body …`")
+                         "resolved --body …`, with --drop-added on an entry with "
+                         "sections added below")
     rb.add_argument("--body-file", dest="body_file", default=None, metavar="PATH",
                     help="read the body from PATH ('-' for stdin)")
     rs.add_argument("--append", action="store_true",
@@ -2410,8 +2478,9 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
         sb.add_argument(f"--{mode}-file", action=_ModeFile, const=mode, metavar="PATH",
                         help=f"--{mode} --body-file PATH")
     sb.add_argument("--replace", nargs=2, action="append", default=None, metavar=("OLD", "NEW"),
-                    help="swap OLD, which must occur exactly once in the body, for NEW; the "
-                         "rest stays byte-identical (repeatable, applied in order)")
+                    help="swap OLD, which must occur exactly once in the body, or else once "
+                         "in the checked or result field, for NEW; the rest stays "
+                         "byte-identical (repeatable, applied in order)")
     spa = sp.add_mutually_exclusive_group()
     spa.add_argument("--append", action="store_true",
                      help="add the --body/--body-file text after the current body, which "
@@ -2463,7 +2532,7 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                     help="set the due date: YYYY-MM-DD or an ISO datetime ('' clears it)")
     sp.add_argument("--author", default=None, help=_ROW_AUTHOR_HELP)
 
-    cm = sub.add_parser("commit", help="commit your pending entries and every changed file")
+    cm = sub.add_parser("commit", help="commit your pending entries and changed files (commit -h says which)")
     cm.add_argument("-m", "--message", default=None,
                     help="the commit message (default: update entries); - reads it from stdin")
     cm.add_argument("--wrap", action="store_true",
@@ -2472,12 +2541,17 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
     cm.add_argument("--dry-run", dest="dry_run", action="store_true",
                     help="list each pending entry (its id's tail, author, kind and lead) "
                          "and each other changed file; commit nothing")
+    cm.add_argument("--take", action="append", default=[], metavar="PATH",
+                    help="also take the whole current change to PATH, a file or directory in "
+                         "the store: from another project's tree a commit leaves every changed "
+                         "file but arcs.jsonl and the new docs its entries name. PATH is read "
+                         "from here when absolute or ./, ../ or ~, else from the store's root. "
+                         "Repeatable")
     who = cm.add_mutually_exclusive_group()
     who.add_argument("--all", dest="everyone", action="store_true",
                      help="take every pending entry and file: by default a commit takes the entries "
                           "this agent session wrote, or with no session, your author's, and from "
-                          "another project's tree no file but arcs.jsonl and the docs they name that are "
-                          "new or first committed by this session")
+                          "another project's tree no file but arcs.jsonl and the new docs they name")
     who.add_argument("--author", default=None, metavar="NAME",
                      help="take NAME's pending entries that no agent session wrote (a script's, "
                           "or the user's in serve or at a terminal) as well as yours")
@@ -2545,6 +2619,9 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                             "and the commit it runs; then exit. Needs no store")
 
     sub.add_parser("tags", help="list tag vocabulary with counts (catches near-synonyms)")
+    sub.add_parser("notes", help="print again the notes this agent session's writes printed "
+                                 "above their ids since it last ran, as `2>&1 | tail -1` "
+                                 "drops them")
 
     sm = sub.add_parser("summary", help="what is open: counts, due entries, arcs, open entries "
                                         "(the session-start text)")
@@ -2990,26 +3067,52 @@ _CLOCK = re.compile(r"(?:(\d{4})-)?(?:(\d\d)-(\d\d)[ T])?~?(?<![:\d])([01]?\d|2[
                     r"(?: (\d\d)-(\d\d)\b(?! ?(?:mins?|minutes?|h|hrs?|hours?|s|secs?|seconds?)\b))?")
 
 
-def _name_future_times(texts, stamp) -> None:
+def _name_future_times(*rows) -> None:
     """A time typed as now that the clock has not reached: hourly loops typed
     the time from memory, minutes ahead of the write ('~04:15Z' at
     04:09Z), even after reading `date -u`, and a pre-registration's text cannot
     be fixed after (dogfood, 2026-11-10). A planned time runs ahead too, mostly
     by more, and under 2 minutes is rounding. So only 2 to 15 minutes ahead,
     and a note, never a refusal: a stamp that is not ISO reads as the oldest
-    time, which no token is ahead of."""
-    now = store.written_at(None, stamp).astimezone(timezone.utc)
-    if toks := _future_times(texts, now):
-        catalog.warn(f"{', '.join(toks)} {'is' if len(toks) == 1 else 'are'} later than this write's "
-                     f"clock, {now:%H:%M}Z: a time meant as now is wrong (`date -u`); a planned one is fine")
+    time, which no token is ahead of. Each row is (texts, stamp); a batch's
+    rows share one note per clock minute, where each row's printed its own
+    (2026-12-01)."""
+    ahead: dict[str, list[str]] = {}
+    for texts, stamp in rows:
+        now = store.written_at(None, stamp).astimezone(timezone.utc)
+        ahead.setdefault(f"{now:%H:%M}", []).extend(_future_times(texts, now))
+    for clock, toks in ahead.items():
+        if toks := list(dict.fromkeys(toks)):
+            catalog.warn(f"{', '.join(toks)} {'is' if len(toks) == 1 else 'are'} later than this "
+                         f"write's clock, {clock}Z: a time meant as now is wrong (`date -u`); a "
+                         f"planned one is fine")
+
+
+# A date up to three plain words after a time dates it, '09:12Z (the 03-04
+# run)', '09:15Z for day 2 (03-05)', and a range's date dates its start,
+# '09:10Z to 11:40Z 03-07' (dogfood, 2026-12-06 and 12-09). Not across a comma
+# or more words: '09:1xZ, as on 03-02' and '09:15Z against the same hours of
+# 03-01' compare a time with another day's. Not a span ('10-15 minutes'), and
+# not across a line break or a date that opens the next stamp ('09:15Z vs
+# 03-01 09:10Z'), which dates that one (audit, 2026-12-16).
+_NEAR_DATE = re.compile(r"(?:\s*(?:-|–|to)\s*~?\d\d?:[0-5][\dx](?::[0-5]\d)?(?:Z| UTC)?)?"
+                        r"(?:(?:['\"(]|[^\S\n])+(?:[A-Za-z]+|\d+(?![-\d]))){0,3}?(?:['\"(]|[^\S\n])*"
+                        r"\b(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b(?![ T]~?\d\d?:[0-5][\dx])"
+                        r"(?! ?(?:mins?|minutes?|h|hrs?|hours?|s|secs?|seconds?)\b)")
 
 
 def _future_times(texts, now) -> list[str]:
-    """The clock times in `texts` 2 to 15 minutes ahead of `now`, each once."""
+    """The clock times in `texts` 2 to 15 minutes ahead of `now`, each once.
+    A time after `not` is the one a correction rejects ('at 09:05Z, not
+    ~09:10Z', dogfood, 2026-12-08), never one meant as now."""
     ahead = []
     for text in texts:
         for m in _CLOCK.finditer(text or ""):
+            if re.search(r"\bnot\s*$", text[max(0, m.start() - 8):m.start()]):
+                continue
             y, mo, d, hh, m1, m2, mo2, d2 = m.groups()
+            if not (mo or mo2) and (near := _NEAR_DATE.match(text, m.end())):
+                mo2, d2 = near.groups()
             mo, d = (mo, d) if mo else (mo2, d2)
             try:
                 day = now.date().replace(year=int(y or now.year), month=int(mo), day=int(d)) \
@@ -3057,19 +3160,23 @@ def _name_new_items(store_dir, written, before=()) -> None:
                      f"was checked against the stored names for a typo"
                      + (f"; these refs start new items: {shown}" if refs else ""))
         return
-    for name in refs:
-        near = _containing(others, name)
-        catalog.warn(f"no other entry names item:{name}, so this ref starts a new item"
-                     + catalog.did_you_mean(name, prior)
-                     + (f"; these contain it: {near}" if near else ""))
-    for name in fresh:
-        # A stored name that holds it is near too: a fuzzy match missed
-        # `relay` beside `relay: the listener on port 9000` (2026-12-02).
-        guess = catalog.did_you_mean(name, prior)
-        near = _containing(others, name, "item")
-        if guess or near:
-            catalog.warn(f"no other entry names item:{name}{guess}"
-                         + (f"; these contain it: {near}" if near else ""))
+
+    def hint(name, typ=None):
+        near = _containing(others, name, typ)
+        return catalog.did_you_mean(name, prior) + (f"; these contain it: {near}" if near else "")
+
+    # A stored name that holds a new target's is near too: a fuzzy match missed
+    # `relay` beside `relay: the listener on port 9000` (2026-12-02).
+    for said, starts in (({x: hint(x) for x in refs}, ", so this ref starts a new item"),
+                         ({x: h for x in fresh if (h := hint(x, "item"))}, "")):
+        if len(said) == 1:
+            (name, h), = said.items()
+            catalog.warn(f"no other entry names item:{name}{starts}{h}")
+        elif said:
+            # One line for a batch: a 12-row add printed one per name (2026-12-01).
+            catalog.warn(f"no other entry names {', '.join(f'item:{x}' for x in said)}"
+                         + (", so these refs start new items" if starts else "")
+                         + "".join(f"; item:{x}: {h[2:]}" for x, h in said.items() if h))
 
 
 def _containing(notes, name: str, typ: str | None = None) -> str:
@@ -3174,12 +3281,19 @@ def _name_past_due(written) -> None:
     """A due date already past at the write: a trial agent registered a
     prediction with the date the user gave, after it, and the skill said
     nothing of it (2026-10-26). The row reads overdue at once."""
-    for n in written:
-        state = store.due_state(n.due) if n.due and store.read_status(n) == "open" else None
-        if state and state[0]:
-            catalog.warn(f"--due {n.due} has passed: {n.id[-10:]} reads overdue "
-                         f"at every session start from now; give a later date if that "
-                         f"window is still open")
+    late = [n for n in written if n.due and store.read_status(n) == "open"
+            and (store.due_state(n.due) or (False,))[0]]
+    if len(late) == 1:
+        catalog.warn(f"--due {late[0].due} has passed: {late[0].id[-10:]} reads overdue "
+                     f"at every session start from now; give a later date if that "
+                     f"window is still open")
+    elif late:
+        # One line for a batch: a 12-row add printed one per row (2026-12-01).
+        shown = ", ".join(f"{n.id[-10:]} ({n.due})" for n in late[:3]) + (
+            f", +{len(late) - 3} more" if len(late) > 3 else "")
+        catalog.warn(f"--due has passed on {len(late)} entries: {shown}; each reads overdue "
+                     f"at every session start from now; give a later date if that window "
+                     f"is still open")
 
 def _name_kept_options(store_dir, old, note) -> None:
     """`supersede` without --option keeps a question's options, and the GUI
@@ -3187,7 +3301,8 @@ def _name_kept_options(store_dir, old, note) -> None:
     its ask while the first version's options stayed on offer (dogfood,
     2026-11-19). Named on the asker's text edit, with the version that set
     them: symbion cannot tell whether the text changed the ask. Quiet on the
-    asker's pick, a reply to someone else's words (the user, 2026-11-28)."""
+    asker's pick, a reply to someone else's words (the user, 2026-11-28), and
+    on the same options again in a session."""
     if not note.options or store.read_status(note) != "open" or old is None \
             or old.body == note.body:
         return
@@ -3196,6 +3311,11 @@ def _name_kept_options(store_dir, old, note) -> None:
     if summ.wrote_it(note.author, chain[-1].author):
         return                                     # an answer, not the asker
     if (pick := summ.picked(note, by_id)) and pick != summ.picked(old, by_id):
+        return
+    # Once a session for a question and its options: an hourly loop that appended
+    # readings got the same note on each, and acted on none (survey, 2026-11-29).
+    if not _first_in_session("options", json.dumps([str(Path(store_dir).resolve()),
+                                                    note.id, note.options])):
         return
     set_by = next(n for n, older in zip(chain, chain[1:] + [None])
                   if older is None or older.options != note.options)
@@ -3273,7 +3393,7 @@ def _echo_clipped_heads(store_dir, written) -> None:
 # clears them, as a compaction drops them from the agent's context. `unmerged`
 # was left off, and a compacted session filed a bug again whose fix sat on
 # another branch (audit, 2026-11-08).
-_HEARD_ONCE = ("open", "alt", "clip", "note", "unmerged", "future")
+_HEARD_ONCE = ("open", "alt", "clip", "note", "unmerged", "future", "options", "said")
 
 
 def _mark_read(ctx, sid: str, at: str) -> None:
@@ -3478,27 +3598,61 @@ def _sessionless_take(ctx, rows, left) -> str | None:
 _ELSEWHERE = "as the store is another project's"   # why a commit left its files (api.elsewhere)
 _NO_COPY = "as no entry keeps a copy"     # why a commit left a line HEAD holds (store.lost_rows)
 _REMOVED = "{} removed from notes.jsonl"  # gitref.committed says it alike
+_TAKE_HINT = "--take PATH takes one you changed"   # for the files a commit left (_ELSEWHERE)
 
 
-def _commit_files(ctx, everyone: bool, author=None) -> tuple[list[str], list[str]]:
-    """The store's changed files but notes.jsonl, split as `commit` takes and
-    leaves them: from another project's tree (api.elsewhere) it takes only
-    arcs.jsonl and the docs its entries name that are new or that this
-    session brought in (api.docs_brought). Each file, as `commit` names
-    them: status shows an untracked dir as one."""
-    s = ctx.store_dir
-    changed = (["diff", "HEAD", "--name-only", "-z"]
-               if gitref._git(s, "rev-parse", "-q", "--verify", "HEAD").returncode == 0
-               else ["ls-files", "-z", "--cached"])
-    new = {f for f in gitref._git(s, "ls-files", "-z", "--others", "--exclude-standard")
-           .stdout.split("\0") if f}
-    files = sorted((new | {f for f in gitref._git(s, *changed).stdout.split("\0") if f})
-                   - {store.NOTES_FILE})
+def _left_tag(away) -> str:
+    """What the line that ends a commit's output adds when the commit left
+    files (_commit_files): their names, so a pipe that keeps one line still
+    shows them, and how to take one."""
+    if not away:
+        return ""
+    more = f", +{len(away) - 3} more" if len(away) > 3 else ""
+    return f" (left uncommitted above: {', '.join(away[:3])}{more}; {_TAKE_HINT})"
+
+
+def _commit_files(ctx, everyone: bool, author=None, take=()) -> tuple[list[str], list[str]]:
+    """The store's changed files but notes.jsonl (gitref.store_changes), split
+    as `commit` takes and leaves them: from another project's tree
+    (api.elsewhere) it takes only arcs.jsonl, the new docs its entries name,
+    and each path `--take` names (`take`, from _take_paths). symbion cannot
+    tell who made an edit, so an edit no one names stays."""
+    changed, new = gitref.store_changes(ctx.store_dir)
+    files = [f for f in changed if f != store.NOTES_FILE]
     if everyone or not api.elsewhere(ctx):
         return files, []
     named = api.docs_named(ctx, api.own_rows(ctx, author))
-    take = {store.ARCS_FILE} | (new & set(named)) | set(api.docs_brought(ctx, named))
-    return [f for f in files if f in take], [f for f in files if f not in take]
+    took = {store.ARCS_FILE} | (new & set(named)) | set(take)
+    return [f for f in files if f in took], [f for f in files if f not in took]
+
+
+def _take_paths(ctx, given, changed) -> list[str]:
+    """The store's paths `commit --take` names, sorted, each checked against
+    `changed` (gitref.store_changes) before anything is staged: a ValueError
+    says which PATH and why. `./`, `../`, `~` or absolute is read from here,
+    any other PATH from the store's root; a directory names the changes under
+    it. notes.jsonl is refused: entries go in by session, and `--take` would
+    stage every session's."""
+    root = ctx.store_dir.resolve()
+    named = _named_store(ctx)
+    where = named.removeprefix("--dir ") if named else str(ctx.store_dir)
+    out = set()
+    for g in given:
+        if not g:                          # Path("") is "." and named the whole store
+            raise ValueError("--take '': an empty PATH names no file")
+        p = Path(g).expanduser()
+        p = (p if p.is_absolute() or g.startswith(("./", "../")) else root / p).resolve()
+        if not p.is_relative_to(root):
+            raise ValueError(f"--take {p}: not in the store {where}")
+        rel = p.relative_to(root).as_posix()
+        if rel == store.NOTES_FILE:
+            raise ValueError(f"--take {rel}: entries go in by session; --all takes every entry")
+        under = [rel] if rel in changed else [
+            c for c in changed if c != store.NOTES_FILE and (rel == "." or c.startswith(rel + "/"))]
+        if not under:
+            raise ValueError(f"--take {rel}: no change to take in {where}")
+        out.update(under)
+    return sorted(out)
 
 
 def _say_pulled(ctx, p, quiet=False, cap=None, news=True) -> int:
@@ -3665,37 +3819,37 @@ def _unshown_news(found, data) -> list[str]:
     return out.getvalue().splitlines()
 
 
-def _pull_then_push(ctx) -> None:
+def _pull_then_push(ctx, tag: str = "") -> None:
     """A shared store's `commit`, once it has committed: api.sync's pull,
     then its push, each said. A pull that stopped holds the push, and a push
     git refused names the commands that retry. Neither is an exit code: the
     commit is made, and a sync that raises holds the push as a stopped pull
-    does."""
+    does. `tag` (_left_tag) ends whichever line ends the output."""
     me = " ".join(filter(None, ["symbion", _named_store(ctx)]))
     try:
         s = api.sync(ctx, timeout=PUSH_TIMEOUT)
     except Exception as e:
         print(f"not pushed: {summ.flatten(str(e)) or type(e).__name__}; the push waits on "
-              f"{me} pull, then {me} push")
+              f"{me} pull, then {me} push{tag}")
         return
     p = s.pulled
     if _say_pulled(ctx, p, quiet=True):
         print(f"not pushed: the pull stopped on {' '.join(p.conflicts)}; the push waits on the "
-              f"merge, then {me} push" if p.conflicts else
-              f"not pushed: the pull failed; the push waits on {me} pull, then {me} push")
+              f"merge, then {me} push{tag}" if p.conflicts else
+              f"not pushed: the pull failed; the push waits on {me} pull, then {me} push{tag}")
         return
     if s.timed_out:
-        print(f"push took over {PUSH_TIMEOUT:g}s and was stopped; the push waits: {me} push")
+        print(f"push took over {PUSH_TIMEOUT:g}s and was stopped; the push waits: {me} push{tag}")
         return
     r = s.pushed
     if r.returncode == 0:
-        print(f"pushed {summ._count(s.carried, 'commit')} to origin")
+        print(f"pushed {summ._count(s.carried, 'commit')} to origin{tag}")
         return
     said = [ln.strip() for ln in r.stderr.split("\n") if ln.strip()]
     why = next((ln for ln in said if ln.startswith("!")),
                said[-1] if said else f"git exited {r.returncode}")
     # Origin moving since this pull is the likeliest refusal, and only a pull mends it.
-    print(f"push failed: {why}; retry: {me} pull, then {me} push")
+    print(f"push failed: {why}; retry: {me} pull, then {me} push{tag}")
 
 
 def _commit_hint(ctx, rows=None) -> str:
@@ -4047,6 +4201,8 @@ def _dispatch(args, ctx) -> int:
         return _serve_all(restart=args.restart, port=args.port)
     if args.cmd == "serve" and args.list:
         return _serve_list()
+    if args.cmd == "notes":                      # the session cache holds them, not the store
+        return _said()
     if args.cmd == "skill":                      # the plugin loads it before a store exists
         return _skill_file(args.name) if args.name else _skill(ctx, args.path, args.unreadable)
 
@@ -4102,7 +4258,7 @@ def _dispatch(args, ctx) -> int:
 
     if args.cmd == "add":
         if args.kind_pos and args.kind:
-            print("add: KIND or --kind, not both", file=sys.stderr)
+            print(_with_kept_body("add: KIND or --kind, not both"), file=sys.stderr)
             return 2
         args.kind = args.kind or args.kind_pos
         if not _take_target(args, "add"):
@@ -4110,15 +4266,16 @@ def _dispatch(args, ctx) -> int:
         flag_row = _row_from_flags(args)
         if args.from_json:
             if set(flag_row) - {"author"}:      # --author is the rows' default
-                print("add: --from-json takes no other note flags", file=sys.stderr)
+                print(_with_kept_body("add: --from-json takes no other note flags"), file=sys.stderr)
                 return 2
             rows, errors = _rows_from_json(args.from_json)
         else:
             if not (args.kind and args.type):
-                print(f"add: a kind and a target are required: `add KIND --target TYPE:NAME`, "
-                      f"`add --kind K --type T [--name N]`, or --from-json PATH; "
-                      f"kinds: {', '.join(ctx.kinds)}; types: {', '.join(sorted(target_types))}; "
-                      f"`symbion schema` says when to use each kind", file=sys.stderr)
+                print(_with_kept_body(
+                    f"add: a kind and a target are required: `add KIND --target TYPE:NAME`, "
+                    f"`add --kind K --type T [--name N]`, or --from-json PATH; "
+                    f"kinds: {', '.join(ctx.kinds)}; types: {', '.join(sorted(target_types))}; "
+                    f"`symbion schema` says when to use each kind"), file=sys.stderr)
                 return 2
             rows, errors = [(None, flag_row)], []
         author = _resolved_author(args)
@@ -4153,8 +4310,10 @@ def _dispatch(args, ctx) -> int:
         pre = [f for f in fields if (k := ctx.kinds.get(f.get("kind"))) and k.status
                and k.verdict] if store.session_key() else []
         now = store.written_at(None, store._now_iso()).astimezone(timezone.utc) if pre else None
+        # Not --checked: it names the run to come, so its time is planned
+        # ('after 18:02Z', refused once, 2026-12-14).
         ahead = list(dict.fromkeys(t for f in pre for t in _future_times(
-            [f.get("body"), f.get("checked"), f.get("result")], now)))
+            [f.get("body"), f.get("result")], now)))
         # Each time marked alone: a retry that fixed one of two was refused for
         # the other, and told to run the same command again (audit, 2026-11-28).
         if fresh := [t for t in ahead if _first_in_session("future", t, unmarked=False)]:
@@ -4180,8 +4339,9 @@ def _dispatch(args, ctx) -> int:
             print(note.id)
             args.wrote.add(note.id)
         _name_unknown_ids(store_dir, [n.body for n in written])
-        for n in written:
-            _name_future_times([n.body, n.checked, n.result], n.created_at)
+        # a pre-registration's checked names a run still to come
+        _name_future_times(*(([n.body, None if n.spec.status and n.spec.verdict else n.checked,
+                               n.result], n.created_at) for n in written))
         _name_open_neighbours(store_dir, written)
         _name_unmerged_fixes(ctx.cfg, store_dir, written)
         _name_near_tags(store_dir, written)
@@ -4377,6 +4537,18 @@ def _dispatch(args, ctx) -> int:
             if n_alt:
                 print(f"note: --grep is a Python regex, where '\\|' is a literal pipe; "
                       f"as {shlex.quote(alt)} it matches {n_alt}", file=sys.stderr)
+        if not total and not args.fixed_strings and re.search(r"\S\s+OR\s+\S", args.grep or ""):
+            # A search engine's OR: `search 'a OR b'` read 0 with no word that
+            # OR is text here, and `a|b` found the entries (2026-12-05).
+            alt = re.sub(r"\s+OR\s+", "|", args.grep)
+            try:
+                n_alt = len(store.query(base, status=args.status,
+                                        **(filt | {"grep": re.compile(alt, re.I | re.M)})))
+            except re.error:
+                n_alt = 0
+            if n_alt:
+                print(f"note: --grep is a regex, where OR is literal text; "
+                      f"as {shlex.quote(alt)} it matches {n_alt}", file=sys.stderr)
         if grep is not None and (arcs := [a for a in store.load_arcs(store_dir) if grep.search(
                 "\n".join((a.id, a.name, a.description or "")))]):
             # `list` lists entries, so an arc named for the words read as
@@ -4533,7 +4705,7 @@ def _dispatch(args, ctx) -> int:
         args.wrote.add(note.id)
         _say_dropped(tip, note)
         _name_unknown_ids(store_dir, [args.body])
-        _name_future_times([args.body, args.result], note.created_at)
+        _name_future_times(([args.body, args.result], note.created_at))
         _name_near_tags(store_dir, [note])
         _name_new_items(store_dir, [note], tip.refs if tip else ())
         if tip is not None and tip.spec.status and tip.spec.verdict \
@@ -4645,8 +4817,8 @@ def _dispatch(args, ctx) -> int:
         if args.arc_id:
             _name_archived_arcs(store_dir, [note])
         _name_unknown_ids(store_dir, [args.body, *(now for _, now in args.replace or ())])
-        _name_future_times([args.body, args.checked, args.result,
-                            *(now for _, now in args.replace or ())], note.created_at)
+        _name_future_times(([args.body, args.checked, args.result,
+                             *(now for _, now in args.replace or ())], note.created_at))
         _name_near_tags(store_dir, [note])
         _name_new_items(store_dir, [note], tip.refs if tip else ())
         _say_dropped(tip, note)
@@ -4669,6 +4841,15 @@ def _dispatch(args, ctx) -> int:
                               else len(args.body.strip()))])
         return 0
 
+    if args.cmd == "commit":
+        # Every PATH before anything: a commit stages as it goes, and `_stage_kept`
+        # rewrites notes.jsonl's order.
+        try:
+            takes = _take_paths(ctx, args.take, gitref.store_changes(store_dir)[0])
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+
     if args.cmd == "commit" and args.dry_run:
         # A careful commit read `git diff` by hand first: `commit` takes every
         # writer's pending rows (dogfood, 2026-10-06).
@@ -4676,7 +4857,7 @@ def _dispatch(args, ctx) -> int:
         keep = (lambda r: True) if args.everyone else \
             store.with_bases(rows, api.own_rows(ctx, args.author))
         mine, left = [r for r in rows if keep(r)], [r for r in rows if not keep(r)]
-        files, away = _commit_files(ctx, args.everyone, args.author)
+        files, away = _commit_files(ctx, args.everyone, args.author, takes)
         def listed(rows, mark=""):
             for r in rows:
                 print(f"  {mark}{(r.get('id') or '?')[-10:]}  {r.get('author') or '?'}  "
@@ -4699,7 +4880,7 @@ def _dispatch(args, ctx) -> int:
             print(f"would leave, {_NO_COPY}: {_REMOVED.format(summ._count(len(lost), 'line'))}")
             listed(lost, "removed  ")
         if away:
-            print(f"would leave, {_ELSEWHERE}: {summ._count(len(away), 'file')}")
+            print(f"would leave, {_ELSEWHERE}: {summ._count(len(away), 'file')} ({_TAKE_HINT})")
             for f in away:
                 print(f"  {f}")
         _say_ignored_archive(store_dir, would=True)
@@ -4721,7 +4902,7 @@ def _dispatch(args, ctx) -> int:
         # Before the commit: it clears the record of what this session wrote.
         news = _news(ctx, (), commit=True)
         ok = api.commit(ctx, args.message or "update entries", everyone=args.everyone,
-                        wrap=args.wrap, as_author=args.author)
+                        wrap=args.wrap, as_author=args.author, take=takes)
         print(gitref.committed(store_dir) if ok else "nothing to commit")
         # A row left here may be a live session's, or one a session left
         # when it ended: the newest's age tells them apart.
@@ -4739,14 +4920,17 @@ def _dispatch(args, ctx) -> int:
             more = f", +{len(lost) - 3} more" if len(lost) > 3 else ""
             print(f"left uncommitted, {_NO_COPY}: {_REMOVED.format(summ._count(len(lost), 'line'))}"
                   f": {ids}{more}; {cmd} --all takes the removal")
+        _say_ignored_archive(store_dir)
+        if news:
+            _print_news(*news, file=sys.stdout)
+        # Last but the push lines, and they repeat it: an agent's pipe often keeps
+        # the last line alone, and a left edit went unseen (2026-11-24).
         away = _commit_files(ctx, True)[0] if not args.everyone and api.elsewhere(ctx) else []
         if away:
             more = f", +{len(away) - 3} more" if len(away) > 3 else ""
             print(f"left uncommitted, {_ELSEWHERE}: {summ._count(len(away), 'file')}: "
-                  f"{', '.join(away[:3])}{more}; {cmd} --all takes them")
-        _say_ignored_archive(store_dir)
-        if news:
-            _print_news(*news, file=sys.stdout)
+                  f"{', '.join(away[:3])}{more}; {cmd} {_TAKE_HINT}, --all takes them all")
+        tag = _left_tag(away)
         for said in ("commit", "wrap") if ok and args.wrap else ("commit",):
             if (mark := _session_mark(said)) is None:
                 continue
@@ -4762,12 +4946,12 @@ def _dispatch(args, ctx) -> int:
             # Silence here read the same as a backed-up store (2026-09-23),
             # unless the store says one disk is the plan.
             if not ctx.cfg.local_only:
-                print("no remote: this store exists on one disk")
+                print(f"no remote: this store exists on one disk{tag}")
         elif ok and store.shared(store_dir):
-            _pull_then_push(ctx)
+            _pull_then_push(ctx, tag)
         elif n:
             push = " ".join(filter(None, ["symbion", _named_store(ctx), "push"]))
-            print(f"{n} commit{'' if n == 1 else 's'} not on origin: {push}")
+            print(f"{n} commit{'' if n == 1 else 's'} not on origin: {push}{tag}")
         return 0 if ok else 1
 
     if args.cmd == "push":
@@ -4909,7 +5093,7 @@ def _dispatch(args, ctx) -> int:
         data["sync"] = [*sync, *_unshown_news(news, data), *([untrusted] if untrusted else [])]
         # A $SYMBION_AUTHOR left exported changes whose view this is: named,
         # unless it is the shell's agent's own name, as Codex's hook sets it.
-        data["reader"] = reader if reader and reader != api.shell_author() else None
+        data["reader"] = reader if reader and reader != api.shell_author(store_dir) else None
         # Both links lead to the same skill directory, so either serves.
         data["skill"] = linked = next((f"~/{link.as_posix()}/SKILL.md" for link in (_SKILL_LINK, _CODEX_SKILL_LINK)
                                        if (Path.home() / link / "SKILL.md").exists()), None)
@@ -5571,7 +5755,7 @@ def _main(argv) -> int:
         try:
             with scope:
                 rc = _dispatch(args, ctx)
-            if rc == 1 and (kept := _keep_body()):     # a refusal the command printed
+            if rc in (1, 2) and (kept := _keep_body()):     # a refusal the command printed
                 print(f"symbion: the body read from stdin is kept: retry with --body-file "
                       f"{shlex.quote(str(kept))}", file=sys.stderr)
         finally:

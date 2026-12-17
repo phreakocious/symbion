@@ -1122,11 +1122,24 @@ def _parse_jsonl(text: str, parse, known=None, fresh=None) -> tuple[list, list]:
     return good, bad
 
 
+_READ_WAITS = _REPLACE_WAITS if os.name == "nt" else (None,)
+
+
 def _read_utf8(file: Path) -> str:
     """A store file's text. A byte that is not UTF-8 (a hand edit saved as
-    Latin-1) stopped every command naming no file: name the line."""
+    Latin-1) stopped every command naming no file: name the line. Windows
+    refuses an open while another process replaces the file, so a read is
+    tried again as `_replace_atomically` tries its rename: a page build read
+    arcs.jsonl while an agent wrote it (2026-12-08). Elsewhere a refused
+    read is a mode bit that waiting will not change, so it raises at once."""
     try:
-        return file.read_text(encoding="utf-8")
+        for wait in _READ_WAITS:
+            try:
+                return file.read_text(encoding="utf-8")
+            except PermissionError:
+                if wait is None:
+                    raise
+                sleep(wait)
     except UnicodeDecodeError as e:
         line = e.object[:e.start].count(b"\n") + 1
         raise ValueError(f"{file} line {line} is not UTF-8 (byte {e.object[e.start]:#04x}); "
@@ -1419,6 +1432,10 @@ def _supersede_unlocked(store, notes, old_id: str, author: str | None = None,
     # so the lock actually serializes the mutation, not just the write.
     old = chain_tip(notes, old_id)
     kinds = K.read_kinds(store) if kinds is None else kinds
+    if replace_body is not None:
+        swapped = _replaced(old, replace_body, given=fields)
+        # A swap in checked or result is that field set, so its rules apply
+        fields = {**fields, **{k: v for k, v in swapped.items() if k != "body"}}
     base = note_to_dict(old)
     if options_seen is not None and tuple(old.options or ()) != tuple(options_seen):
         fields = {k: v for k, v in fields.items() if k != "options"}
@@ -1428,7 +1445,7 @@ def _supersede_unlocked(store, notes, old_id: str, author: str | None = None,
     if prepend_body is not None:
         base["body"] = appended(prepend_body, old.body) if old.body else prepend_body
     if replace_body is not None:
-        base["body"] = _replaced(old, replace_body)
+        base["body"] = swapped["body"]
     # A row bodiless already, from before the rule, may stay so.
     if (old.body or "").strip() and says_nothing(base):
         raise NoBody(f"no body: this edit would leave {old.id} without one; only a run's "
@@ -1559,29 +1576,51 @@ def _refuse_dropped_sections(notes, old: Note, kept: Note, note: Note) -> None:
                          f"--replace OLD NEW swaps one span, and --drop-added writes this body anyway")
 
 
-def _replaced(old: Note, pairs) -> str:
-    """`old`'s body with each (was, now) swapped in turn. `was` must occur
-    once: find twice, so an overlapping second match counts too."""
-    body, tail = old.body or "", old.id[-10:]
+def _once(text: str, was: str) -> int:
+    """Where `was` starts in `text` when it occurs there exactly once, else
+    -1. Found twice, so an overlapping second match counts too."""
+    first = text.find(was) if was else -1
+    return first if first >= 0 and text.find(was, first + 1) < 0 else -1
+
+
+def _replaced(old: Note, pairs, given=()) -> dict:
+    """`old`'s body, and its checked or result where a pair's text sits in
+    one of them and not in the body, with each (was, now) swapped in turn.
+    `was` must occur once in the body, or else once in those two fields
+    together: replaces kept coming for text in a check's result after the
+    refusal named --result (2026-12-11). `given` is the
+    fields the caller sets whole, which a replace does not reach."""
+    texts, tail = {"body": old.body or "", "checked": old.checked or "",
+                   "result": old.result or ""}, old.id[-10:]
     for was, now in pairs:
-        first = body.find(was) if was else -1
-        if first >= 0 and body.find(was, first + 1) < 0:
-            body = body[:first] + now + body[first + len(was):]
+        if (at := _once(texts["body"], was)) >= 0:
+            field = "body"
+        else:
+            hits = [f for f in ("checked", "result") if was and was in texts[f]]
+            field = hits[0] if len(hits) == 1 and was not in texts["body"] else None
+            at = _once(texts[field], was) if field and field not in given else -1
+        if at >= 0:
+            texts[field] = texts[field][:at] + now + texts[field][at + len(was):]
             continue
         shown = was if len(was) <= 60 else was[:57] + "..."
-        held = [f for f in ("checked", "result") if was and was in (getattr(old, f) or "")]
-        if first >= 0:
+        if was and texts["body"].count(was) > 1:
             why = (f"occurs more than once in {tail}'s body, and a replace swaps text that "
                    f"occurs exactly once: give more of it")
-        elif held:      # agents retried blind when the text sat in one (dogfood, 2026-11-10)
-            why = (f"is in {tail}'s {held[0]}, not its body: `--{held[0]} TEXT` rewrites "
-                   f"that field whole")
+        elif field in given:
+            why = f"is in {tail}'s {field}, which --{field} also sets: give one of the two"
+        elif field:
+            why = f"occurs more than once in {tail}'s {field}: give more of it"
+        elif was and was in texts["body"]:
+            why = f"occurs more than once in {tail}'s body: give more of it"
+        elif was and any(was in texts[f] for f in ("checked", "result")):
+            why = f"is in more than one of {tail}'s fields: give more of it"
         elif was:
-            why = f"is not in {tail}'s body: `symbion show {tail}` prints it as it is now"
+            why = f"is not in {tail}'s text: `symbion show {tail}` prints it as it is now"
         else:
             why = "is empty: give the text to swap"
         raise ValueError(f"replace: {shown!r} {why}; nothing was written")
-    return body
+    return {"body": texts["body"], **{f: texts[f] for f in ("checked", "result")
+                                      if texts[f] != (getattr(old, f) or "")}}
 
 
 def supersede(store, old_id: str, author: str | None = None, canonicalize=None,
@@ -2310,8 +2349,8 @@ def commit(store, message: str, cfg, keep=None, files: bool = False,
     and the registry; every other row stays pending (_stage_kept), and so
     does every other file unless `files`. `paths`, store-relative, are
     the docs a GUI commit's rows name: those no commit has taken and git
-    does not ignore are staged too. `edits` are tracked docs whose change is
-    staged as well (api.docs_brought). `wrap` names who ends a session
+    does not ignore are staged too. `edits` are store paths whose change is
+    staged as well, a deletion included (`commit --take`). `wrap` names who ends a session
     with this commit: a `Wrap:` line in the one trailer block (a second
     `-m` would put `Rows:` outside it), and summary reads the newest. A
     wrap commits even with nothing staged. In a shared store the commit is
@@ -2351,7 +2390,7 @@ def commit(store, message: str, cfg, keep=None, files: bool = False,
                 r = subprocess.run([*git, "--literal-pathspecs", "add", "--", *new],
                                    capture_output=True, text=True, encoding="utf-8")
         if r.returncode == 0 and edits:
-            # Edits the caller vouches for: a doc its session brought in (api.docs_brought).
+            # Edits the caller vouches for: the paths `commit --take` names.
             r = subprocess.run([*git, "--literal-pathspecs", "add", "--", *edits],
                                capture_output=True, text=True, encoding="utf-8")
         if r.returncode == 0:
@@ -2975,7 +3014,16 @@ def _write_arcs_unlocked(store, acts) -> None:
 
 def _slugify(name: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", nfc(name).lower()).strip("-")
-    return (s or "arc")[:48]
+    return _cut_slug(s or "arc", 48)
+
+
+def _cut_slug(s: str, n: int) -> str:
+    """At most n chars, cut at the last dash in reach: a mid-word cut put
+    half a word in every --arc-id of one arc (2026-12-09)."""
+    if len(s) <= n:
+        return s
+    i = s.rfind("-", 0, n + 1)
+    return s[:i] if i > 0 else s[:n]
 
 
 def create_arc(store, name, description, target_scope, author="unknown",
@@ -2991,7 +3039,7 @@ def create_arc(store, name, description, target_scope, author="unknown",
         slug, n = base, 2
         while slug in ids:                       # stable, URL-safe, collision-free slug
             suffix = f"-{n}"
-            slug = base[:max(0, 48 - len(suffix))] + suffix  # cap the FINAL id, not base
+            slug = _cut_slug(base, 48 - len(suffix)) + suffix  # cap the FINAL id, not base
             n += 1
         act = Arc(id=slug, name=name, description=description,
                        target_scope=target_scope, created_at=_now_iso(),

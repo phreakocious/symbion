@@ -305,7 +305,7 @@ print as plain text, from either hook.
 
 | output | meaning |
 |---|---|
-| `symbion: open outside arcs: bug 0, task 0, question 0, prediction 0` (`; N open in arcs` when arcs hold any, `; N parked` when any open entry is parked), then a line per arc and the open entries | working |
+| `symbion: open outside arcs: bug 0, task 0, question 0, prediction 0` (`; N open in arcs` when arcs hold any, `; N parked` when any open entry is parked, with how many have no due date, `; N pending pre-registrations with no due date` when any has none), then a line per arc and the open entries | working |
 | `symbion --dir ../other-notes: open outside arcs: …` | working, on a store this repo's tree does not name (`--dir`, `SYMBION_DIR`, or a cwd inside a store); the header names it, so two summaries in one session can be told apart |
 | either, then `  N entries not yet in the store's git (symbion commit)` | working; `/symbion:wrap` at session end commits them |
 | either, then `… (symbion commit --all once their session has ended, the newest written 2h ago)` | the entries are another session's, and `symbion commit` takes only yours: `--all` takes them once that session has ended. The age is the only clue to whether it has: an idle session that is still open writes nothing either |
@@ -417,10 +417,10 @@ takes them too, for a session that ended without committing. `commit --author NA
 also takes NAME's entries that no agent session wrote: a script's, or yours from `serve` or
 a terminal. Such an entry is whole once written, so the lines that name it say to take
 it now. From another project's
-tree, as with `--dir ../other-notes`, it takes no file but `arcs.jsonl` and the docs
-your entries name that are new or that your session first committed: the store's other changed
-files are its own project's work, and it names them. A doc your session first committed
-goes in with every edit to it, whoever made the edit.
+tree, as with `--dir ../other-notes`, it takes no file but `arcs.jsonl` and the new docs
+your entries name: the store's other changed files may be its own project's work, half done,
+and it names them, on its last line too. `--take PATH` takes a file you changed, its whole
+change: symbion cannot tell who made an edit.
 A line the last commit holds that is gone from `notes.jsonl`, with no copy an edit
 kept under a new id (a hand edit, a repair), is no session's: `commit` and its dry
 run name it, and only `commit --all` takes the removal.

@@ -114,13 +114,16 @@ def _a_serve(pid: int) -> bool:
 
 
 def listens(port: int) -> bool:
-    """Something on this machine accepts a connection on `port`."""
+    """Something on this machine accepts a connection on `port`, on either
+    loopback: `serve --host ::1` is one too (audit, 2026-12-16)."""
     import socket
-    try:
-        socket.create_connection(("127.0.0.1", port), timeout=1).close()
-        return True
-    except OSError:
-        return False
+    for host in ("127.0.0.1", "::1"):
+        try:
+            socket.create_connection((host, port), timeout=1).close()
+            return True
+        except OSError:
+            pass
+    return False
 
 
 def signal_all(restart: bool, timeout: float = 30.0, port=None) -> list[tuple[str, dict]]:

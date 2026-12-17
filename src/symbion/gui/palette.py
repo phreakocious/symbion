@@ -81,9 +81,15 @@ def answer(ctx, q: str) -> dict:
     if not q:
         return {"entries": len(here)}
     tail = [S.id_tail(q)]
-    return {"entries": len(here), "say": len(S.query(here, grep=search_pattern(q))),
+    return {"entries": len(here), "say": len(_say(here, q)),
             "by_id": [{k: v for k, v in _entry(n, (), tail).items() if k != "peek"}
                       for n in here if id_hit(n.id, q)]}
+
+
+def _say(here: list, q: str) -> list:
+    """The entries that say `q`, as /notes?q= lists them: a retired one
+    only by its id, which "entries by id" finds."""
+    return [n for n in S.query(here, grep=search_pattern(q)) if not summ.retired(n)]
 
 
 def _ask(url: str, q: str) -> dict | None:
@@ -141,7 +147,8 @@ def rows(ctx, author: str, q: str) -> list[dict]:
     mute = len(others) - len(heard)
     if not q:
         active = sum(not a.archived for a in S.load_arcs(ctx.store_dir))
-        meta = {"/notes": str(len(here)), "/arcs": f"{active} active" if active else ""}
+        meta = {"/notes": str(sum(map(summ.listed, here))),
+                "/arcs": f"{active} active" if active else ""}
         return [g for g in (
             _group("go to", [{"icon": icon, "text": label, "href": path, "meta": meta.get(path, "")}
                              for label, path, icon in _PLACES]),
@@ -195,7 +202,8 @@ def rows(ctx, author: str, q: str) -> list[dict]:
                for (typ, name), c in on.most_common() if aimed(typ, name)]
     tags = [{"icon": "tag", "html": marked(f"#{t}", words), "mono": True,
              "meta": f"tag · {summ._count(c, 'entry')}", "href": href(tag=t)}
-            for t, c in Counter(t for n in here for t in n.tags).most_common() if has(f"#{t}")]
+            for t, c in Counter(t for n in here for t in n.tags if summ.listed(n, t)).most_common()
+            if has(f"#{t}")]
     found = places + arcs + targets + tags
     shown = places + arcs[:TYPED if of else EACH] + targets[:TYPED if of else EACH] + tags[:EACH]
     if shown:
@@ -203,8 +211,7 @@ def rows(ctx, author: str, q: str) -> list[dict]:
     if acts := _actions(ctx, author, has):
         groups.append(_group("do", acts))
 
-    grep = search_pattern(q)
-    hits = S.query(here, grep=grep)
+    hits = _say(here, q)
     say = sorted(((r, a["say"]) for r, a in heard if isinstance(a.get("say"), int) and a["say"]),
                  key=lambda rc: -rc[1])
     if hits:
@@ -215,7 +222,7 @@ def rows(ctx, author: str, q: str) -> list[dict]:
             "entries here",
             [_entry(n, words) for n in hits[:ENTRIES]]
             + [{"icon": "search", "text": f"All {summ._count(len(hits), 'entry')} here "
-                                          f"that say “{q}”",
+                                          f"that {'says' if len(hits) == 1 else 'say'} “{q}”",
                 "meta": "All entries", "href": href(q=q)}],
             " · ".join(filter(None, (_of(min(len(hits), ENTRIES), len(hits)), "open first")))))
     elif say:

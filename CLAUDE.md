@@ -13,8 +13,10 @@ an item, an arc or the project, kept in a sibling git repo of JSONL.
   that reverses a spec's decision adds a dated note at that decision; renames and
   signatures need none.
 - Before you trust a new or changed test, break the code it guards and watch the test
-  fail. In a checkout that is your installed symbion, break a copy: copy `src`, `tests`
-  and `pyproject.toml` to a scratch dir and patch there. `tests/conftest.py` puts that
+  fail. In a checkout that is your installed symbion, break a copy: copy what the sdist
+  ships, `src`, `tests`, `docs`, `plugin`, `.claude-plugin`, `README.md`, `package.json`
+  and `pyproject.toml`, to a scratch dir and patch there. With `src`, `tests` and
+  `pyproject.toml` alone, the plugin and doc tests fail. `tests/conftest.py` puts that
   copy's `src/` first.
 - A commit that adds to a test's exemption list names the addition in its message.
 - A `# ponytail: <limit, upgrade path>` comment marks a deliberate simplification.

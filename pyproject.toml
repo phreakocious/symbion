@@ -1,6 +1,6 @@
 [project]
 name = "symbion"
-version = "0.18.2"
+version = "0.18.3"
 description = "A ticket queue your coding agent keeps: each new Claude Code, Codex or Hermes session starts with the open bugs, tasks and questions. Plain JSONL in a git repo beside yours. No server, no MCP."
 keywords = ["claude-code", "codex", "hermes", "agent-memory", "ai-agents", "issue-tracker", "session-handoff", "context", "jsonl", "git"]
 readme = "README.md"
@@ -22,7 +22,7 @@ symbion = "symbion.cli:main"
 
 [project.optional-dependencies]
 # The floor is the NiceGUI the suite runs on: a lower one goes untested.
-gui = ["nicegui>=4.1", "pygments>=2.13"]
+gui = ["nicegui>=4.2", "pygments>=2.13"]
 # ruff has no OpenBSD wheel and builds only with Rust; the lint test skips there.
 test = ["pytest", "pytest-asyncio", "pytest-xdist", "ruff>=0.15; platform_system != 'OpenBSD'"]
 

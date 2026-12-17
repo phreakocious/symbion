@@ -61,6 +61,26 @@ def sides(tmp_path, monkeypatch):
     return a, b
 
 
+def test_a_cross_tree_commit_ends_on_the_push_result_with_the_left_files(sides, tmp_path,
+                                                                          capsys):
+    """A shared store's commit pushes, and the push's result ends the output:
+    it repeats the files a commit from another project's tree left, as the
+    unpushed line does. A sibling repo whose `.symbion` names clone a owns it."""
+    a, b = sides
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    git(proj, "init", "-q")
+    (proj / ".symbion").write_text("../a\n", encoding="utf-8")
+    (a / "tools").mkdir()
+    (a / "tools" / "lint.sh").write_text("half done\n", encoding="utf-8")
+    add(a, "from afar")
+    capsys.readouterr()
+    assert sym(a, "commit") == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "pushed 1 commit to origin (left uncommitted above: tools/lint.sh; --take PATH takes "
+        "one you changed)")
+
+
 def test_a_write_in_a_shared_store_stamps_the_clones_side(sides):
     a, b = sides
     assert sym(a, "add", "--kind", "task", "--type", "project", "--body", "x") == 0
@@ -264,7 +284,7 @@ def commit_here(clone, monkeypatch, *args) -> int:
     """`commit` that stays on this disk: it pulls and pushes in a shared
     store, and a test that needs a commit origin lacks must not run that."""
     with monkeypatch.context() as m:
-        m.setattr(cli, "_pull_then_push", lambda ctx: None)
+        m.setattr(cli, "_pull_then_push", lambda ctx, tag="": None)
         return sym(clone, "commit", *args)
 
 

@@ -417,6 +417,7 @@ def test_hook_in_a_linked_worktree_reads_the_main_checkouts_store(git_repo, tmp_
 
 # ---- the gotcha hook ----
 GOTCHAS = HOOK.with_name("gotchas.sh")
+SHIM = Path(__file__).resolve().parents[1] / "plugin/hooks/gotchas.sh"
 
 
 def _touch(env, payload):
@@ -501,6 +502,71 @@ def test_a_subagent_gets_a_gotcha_the_main_agent_already_had(git_repo, tmp_path)
     assert call(agent_id="a1") == "", "a subagent: once too"
     assert "readme trap" in call(agent_id="a2")
     assert call({"agent_id": "a9"}) == "", "a tool's argument named agent_id is not the call's"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Git's cat.exe runs only beside its DLLs")
+def test_a_calls_common_path_needs_no_command_but_cat(git_repo, tmp_path):
+    """Each process the hook started cost about 15 ms on Windows idle, and
+    with the CPU saturated every call ran past the 5 s timeout (2026-12-15).
+    With only `cat` on PATH the hook still reads the session, the call, an
+    edit's Windows path, its marks and a subagent's id, and delivers. A `$(…)`
+    around a builtin also starts one, and this does not see it."""
+    s = tmp_path / "proj-notes"
+    store.ensure_store(s)
+    hit = store.add(s, kind="note", target={"type": "file", "name": "src/serve.py"},
+                    author="ann", tags=["gotcha"], body="serve trap")
+    env = {**SRC_ENV, "PATH": TOOLS, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "c")}
+    r = subprocess.run([SH, str(HOOK)], cwd=git_repo, capture_output=True, text=True, env=env,
+                       input=json.dumps({"session_id": "s1", "hook_event_name": "SessionStart"}))
+    assert r.returncode == 0, r
+    # A cat that counts its runs: the input's is the one a call may start.
+    bare, log = tmp_path / "bare", tmp_path / "cat.log"
+    bare.mkdir()
+    (bare / "cat").write_text(f'#!/bin/sh\necho x >> "{log}"\nexec {shutil.which("cat")} "$@"\n')
+    (bare / "cat").chmod(0o755)
+    env["PATH"] = str(bare)
+
+    def touch(payload, hook=GOTCHAS):
+        before = log.read_text().count("x") if log.exists() else 0
+        r = subprocess.run([SH, str(hook)], input=json.dumps(payload), capture_output=True,
+                           text=True, encoding="utf-8", env=env)
+        assert r.returncode == 0 and r.stderr == "", r
+        assert log.read_text().count("x") - before == 1, "one cat, the input's"
+        return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] if r.stdout else ""
+    read = {"session_id": "s1", "tool_name": "Read",
+            "tool_input": {"file_path": f"{git_repo}/src/serve.py"}}
+    assert "serve trap" in touch(read)
+    assert touch(read) == "", "the seen marks were read"
+    edit = {"session_id": "s1", "tool_name": "Edit",
+            "tool_input": {"file_path": "C:\\proj\\src\\serve.py", "old_string": "a"}}
+    assert touch(edit) == _shown(hit)
+    sub = {"session_id": "s1", "agent_id": "a1", "tool_name": "Read",
+           "tool_input": read["tool_input"]}
+    assert "serve trap" in touch(sub)
+    # The plugin's shim runs the package script in its own shell.
+    (tmp_path / "c" / "symbion" / "skill_dir").write_text(f"{GOTCHAS.parent}\n")
+    assert "serve trap" in touch({**sub, "agent_id": "a2"}, hook=SHIM)
+
+
+def test_what_the_builtins_leave_is_read_as_before(git_repo, tmp_path):
+    """The hook reads session_id from the text before tool_input, and turns a
+    call's first 32 Windows backslashes to / itself (2026-12-15). A harness
+    that sends session_id after tool_input is read as before, and so is a path
+    past the 32nd backslash."""
+    s = tmp_path / "proj-notes"
+    store.ensure_store(s)
+    store.add(s, kind="note", target={"type": "file", "name": "src/serve.py"},
+              author="ann", tags=["gotcha"], body="serve trap")
+    env = {**SRC_ENV, "PATH": TOOLS, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "c")}
+    r = subprocess.run([SH, str(HOOK)], cwd=git_repo, capture_output=True, text=True, env=env,
+                       input=json.dumps({"session_id": "s1", "hook_event_name": "SessionStart"}))
+    assert r.returncode == 0, r
+    late = {"tool_name": "Read", "tool_input": {"file_path": f"{git_repo}/src/serve.py"},
+            "session_id": "s1"}
+    assert "serve trap" in _touch(env, late)
+    deep = "dir " + "\\".join(["C:"] + ["d"] * 40) + " && type C:\\proj\\src\\serve.py"
+    assert "serve trap" in _touch(env, {"session_id": "s1", "agent_id": "a1", "tool_name": "Bash",
+                                        "tool_input": {"command": deep}})
 
 
 def _shown(*rows, sym="symbion"):

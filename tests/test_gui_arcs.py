@@ -388,11 +388,11 @@ async def test_the_phases_editor_sets_phases_and_shows_a_refusal(user: User, see
     await user.open(f"/arc?id={act.id}")
     user.find(marker="arc-edit").click()
     user.find(marker="arc-phases").elements.pop().set_value("todo, next step, doing")
-    user.find(marker="arc-phases-save").click()
+    user.find(marker="arc-save").click()
     assert store.load_arcs(ctx.store_dir)[0].phases == ("todo", "next step", "doing")
     await see(user, "checklist-phase")
     user.find(marker="arc-phases").elements.pop().set_value("todo, Done")
-    user.find(marker="arc-phases-save").click()
+    user.find(marker="arc-save").click()
     await user.should_see("reserved")
     assert store.load_arcs(ctx.store_dir)[0].phases == ("todo", "next step", "doing")
 

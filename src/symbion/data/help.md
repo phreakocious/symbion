@@ -19,9 +19,10 @@ age is that version's. Where an agent wrote an entry under someone else's
 name, as when it relays your words, the author reads `NAME via claude`, NAME
 being yours.
 
-Every chip is a link. Click one to list every entry that shares it,
-except a retired one (Special tags, below); click another on that list to
-narrow it. Click an entry's id to open it alone,
+Every chip is a link. Click a kind, status, tag or `project` chip to
+list every entry that shares it, except a retired one (Special tags,
+below); click another on that list to narrow it. Any other target chip,
+and a ref chip, opens that object's page, retired entries included. Click an entry's id to open it alone,
 with its earlier versions.
 
 Drop a file on any page to start an entry from it. A file of this project
@@ -141,8 +142,9 @@ Three tags mean something to symbion:
   touches that file in a session.
 - `retired` marks a record or a check that no longer holds: an entry of a
   kind that is never open. symbion stops offering it to agents as a current
-  fact, gotcha warnings included, and leaves it off the Summary and every
-  entry list, each of which says how many it left off and links them. The
+  fact, gotcha warnings included, and leaves it off the Summary's boards and
+  All entries, which says how many it left off, and out of each count beside
+  a link to All entries, the Tags page's included. The
   `retired` tag filter lists it, and its id, pasted in the search too, finds
   it. It stays in the history. On a kind that is open until resolved,
   `retired` is how it ended, and hides nothing.

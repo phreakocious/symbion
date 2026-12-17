@@ -127,7 +127,7 @@ A write is pending until `symbion commit`, and on this disk only until
 `symbion push`. `commit` takes the entries this session wrote, under any author
 (`--author NAME` also takes NAME's written outside any session),
 and the store's changed files (from another project's tree, only `arcs.jsonl` and
-the docs they name, new or first committed by this session); `--all` takes every entry and file, `--dry-run` lists what it would take. Each write and each commit says what is
+the new docs they name: add `--take PATH` for a file you edited); `--all` takes every entry and file, `--dry-run` lists what it would take. Each write and each commit says what is
 still pending or unpushed.
 
 ## Reading
@@ -166,8 +166,8 @@ under the store's `docs/`; the entry names it by its path there
 A trap, such as a test that passes alone and fails in its file's run or a step
 that must come before an edit, goes on its file tagged `gotcha`: in Claude Code,
 Codex, Pi and Hermes, the first non-symbion call in each session or subagent that names
-the file, alone or with one other, prints its first 200 characters, so the trap and its fix fit in them. One
-trap is one entry; a how-to is a plain note.
+the file, alone or with one other, prints its first 200 characters: put the trap and
+its fix in a first paragraph that fits. One trap is one entry; a how-to is a plain note.
 
 A `check` reaches no open view, so a running job also needs a `task` due at
 its end, to the hour (`--due 2026-11-10T16:30`), resolved with the result. A

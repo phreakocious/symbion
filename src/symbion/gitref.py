@@ -1403,10 +1403,23 @@ def registry_modified(store_dir) -> bool:
     out = _git(store_dir, "--no-optional-locks", "status", "--porcelain", "-z", "--",
                store.ARCS_FILE).stdout
     for entry in filter(None, out.split("\0")):
-        if not entry.startswith("??") or (store_dir / entry[3:]).read_text(
-                encoding="utf-8").strip():
+        if not entry.startswith("??") or store._read_utf8(store_dir / entry[3:]).strip():
             return True
     return False
+
+
+def store_changes(store_dir) -> tuple[list[str], set[str]]:
+    """(every changed path in the store, sorted, the untracked ones): what
+    `commit` takes or leaves, and what `commit --take` may name. One status
+    call, without the index lock. `--no-renames`: a rename's old name went
+    unlisted, and taking its new name alone committed a copy (2026-12-09).
+    `-uall`: each file in an untracked directory, as `git add` takes them."""
+    r = _git(store_dir, "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames",
+             "-uall")
+    if r.returncode != 0:
+        return [], set()
+    entries = [e for e in r.stdout.split("\0") if e]
+    return sorted({e[3:] for e in entries}), {e[3:] for e in entries if e.startswith("??")}
 
 
 def committed(store_dir) -> str:
@@ -1420,7 +1433,7 @@ def committed(store_dir) -> str:
                          "--format=%(trailers:key=Rows,valueonly)%x00"
                          "%(trailers:key=Arcs,valueonly)", errors="replace").stdout.partition("\0")
     rows, arcs = store.by_author(rows.strip()), store.by_author(arcs.strip())
-    paths = [p for p in _git(store_dir, "show", "-z", "--name-only", "--format=", "HEAD")
+    paths = [p for p in _git(store_dir, "show", "-z", "--name-only", "--no-renames", "--format=", "HEAD")
              .stdout.split("\0") if p.strip()]
     if not paths:                                 # a wrap with nothing pending
         return "committed: the message alone, no entries or files"

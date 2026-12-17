@@ -1094,14 +1094,14 @@ def test_uncommitted_is_zero_on_a_clean_store(tmp_path):
     assert gitref.uncommitted(tmp_path) == (0, False)
 
 
-def test_the_reads_never_rewrite_an_index(tmp_path, repo, monkeypatch):
+def test_the_reads_never_rewrite_an_index(tmp_path, repo):
     """A porcelain `git diff` or `git status` rewrites the index, under
     index.lock, when a tracked file's stat data is stale, and a `git add`
     beside it refuses: a `symbion commit` failed so while the GUI polled
     (2026-10-16). In a scratch repo, 4 of 400 adds refused beside a
     `git diff --numstat` loop, 0 beside plumbing. `--no-optional-locks`
     stops `status`, not `diff`."""
-    from symbion import api, cli, store
+    from symbion import cli, store
     s = tmp_path / "s"
     store.ensure_store(s)
     (s / "docs").mkdir(exist_ok=True)
@@ -1118,11 +1118,32 @@ def test_the_reads_never_rewrite_an_index(tmp_path, repo, monkeypatch):
     assert cli._ignored_paths(s, "archive") == []
     assert gitref._dirty_paths(Config(project_root=repo)) == []
     assert gitref.diff_text(Config(project_root=repo), "HEAD~1", "--", "f0") == ""
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
-    assert api.docs_brought(api.resolve(str(s)), ["docs/x.md"]) == []
+    assert gitref.store_changes(s) == ([], set())
     for r, st in before.items():
         now = os.stat(r / ".git" / "index")
         assert (now.st_ino, now.st_mtime_ns) == (st.st_ino, st.st_mtime_ns), r.name
+
+
+def test_store_changes_lists_deletions_both_rename_halves_and_untracked_files(tmp_path):
+    """`commit --take` checks a PATH against this list. A rename's old name
+    went unlisted by `git diff --name-only`, and taking the new name alone
+    committed a copy (2026-12-09)."""
+    from symbion import store
+    s = tmp_path / "s"
+    store.ensure_store(s)
+    for name in ("a.md", "c.md", "sub/b.md"):
+        (s / name).parent.mkdir(exist_ok=True)
+        (s / name).write_text("v1\n")
+    _run(s, "add", "-A")
+    _run(s, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+    assert gitref.store_changes(s) == ([], set())
+    _run(s, "mv", "a.md", "a2.md")
+    (s / "c.md").unlink()
+    (s / "sub" / "b.md").write_text("v2\n")
+    (s / "dir").mkdir()
+    (s / "dir" / "n e w.md").write_text("new\n")
+    assert gitref.store_changes(s) == (
+        ["a.md", "a2.md", "c.md", "dir/n e w.md", "sub/b.md"], {"dir/n e w.md"})
 
 
 def test_the_registry_reads_changed_staged_or_new_with_rows(tmp_path):

@@ -775,17 +775,21 @@ def test_stop_with_a_port_signals_only_the_serve_on_it(monkeypatch, capsys):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="--stop refuses on Windows")
-def test_stop_with_a_port_names_a_listener_that_keeps_no_record(monkeypatch, capsys):
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_stop_with_a_port_names_a_listener_that_keeps_no_record(monkeypatch, capsys, host):
     """A serve on a scratch store, started with the user's cache, keeps no
     record, and `serve --stop --port N` said no serve ran on N while it
     listened (dogfood, 2026-11-24). With a listener there, it says so, how
-    to stop it, and exits 1."""
+    to stop it, and exits 1. A `--host ::1` serve too (audit, 2026-12-16)."""
     import socket
     from symbion import cli
     from symbion.gui import servers
     monkeypatch.setattr(servers, "live", lambda: [])
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as s:
+        try:
+            s.bind((host, 0))
+        except OSError:
+            pytest.skip(f"no {host} on this machine")
         s.listen()
         port = s.getsockname()[1]
         assert cli.main(["serve", "--stop", "--port", str(port)]) == 1

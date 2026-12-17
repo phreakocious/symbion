@@ -11,7 +11,8 @@ below the open entries.
    of theirs answered is an open `question`: the ask in plain words, and when
    its answers fit in three, `--option` for each, the default first. An offer
    to keep the store (file a task, set a due date, tag an entry) is no ask:
-   do it or drop it. An ask held only in chat, a note, a resolved entry or the
+   do it or drop it. A date for an untouched entry is a call on the work:
+   step 2 asks it. An ask held only in chat, a note, a resolved entry or the
    handoff is not an open `question`. Where `symbion schema` lists no
    `question` kind, the handoff's paragraph names each such ask instead, with
    what the work does until an answer.
@@ -30,6 +31,14 @@ below the open entries.
    - each one whose truth changed: `supersede`;
    - each gotcha the hook printed this session that no longer holds:
      `supersede <id> --add-tag retired`.
+
+   The entries `symbion summary` lists as untouched get checked against the
+   repo and the store, each one. One that is done or a twin: `resolve --body`,
+   citing what settled it. A call on the work (park it, give it a date, keep
+   working it) goes in one `question`: a line for each entry and the plan for
+   it. While an earlier plan question is open (`symbion list --kind question
+   --status open`), the lines go below it, `supersede ID --append`, not in a
+   second one. An entry the session already settled with the user needs none.
 
    A practice for one file is its `gotcha`. A practice about the harness or
    the user stays in your own memory. A practice for the whole repo (a check

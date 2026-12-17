@@ -5,31 +5,51 @@
 # row. `symbion summary --hook` writes the session's list at session start
 # (_list_gotchas in cli.py): an id, a name, the JSON-escaped line and the
 # name's root dir per row and name. This runs on every such call, so it reads
-# that list with shell builtins and one sed, and never runs symbion. It never
-# fails a tool call.
-# POSIX sh, as session_start.sh is.
+# that list with shell builtins, and never runs symbion. It never fails a tool
+# call.
+# POSIX sh, as session_start.sh is. A process this starts on a call's common
+# path costs: on Windows about 15 ms each idle, and with the CPU saturated
+# every call ran past the 5 s timeout (2026-12-15). Past `$(cat)`, that path
+# starts none.
 input=$(cat)
-# No capture group: OpenBSD's sed is quadratic with one over a long line, and a
-# 20 KB call outran the 5 s timeout there (2026-11-10).
-sid=$(printf '%s' "$input" | sed -n '/"session_id"/{s/.*"session_id" *: *"//;/^[A-Za-z0-9_-]*"/!d;s/".*//;p;}')
+# The text before tool_input, where a file's text cannot put a key: Claude
+# Code, Pi and Hermes send session_id, hook_event_name, tool_name and agent_id
+# there, and only there is agent_id read.
+head=${input%%'"tool_input"'*}
+# The string value of key $1 in the head, as _v, else nothing.
+val() {
+  _v=
+  case "$head" in *"\"$1\""*) ;; *) return 0 ;; esac
+  _v=${head##*"\"$1\""}
+  _v=${_v#"${_v%%[! :]*}"}
+  case "$_v" in \"*) _v=${_v#?}; _v=${_v%%\"*} ;; *) _v= ;; esac
+}
+val session_id; sid=$_v
+# A harness that sends session_id after tool_input, at the cost of a sed: no
+# capture group, since OpenBSD's sed is quadratic with one over a long line,
+# and a 20 KB call outran the 5 s timeout there (2026-11-10).
+if [ -z "$sid" ]; then
+  case "$input" in
+    *'"session_id"'*)
+      sid=$(printf '%s' "$input" | sed -n '/"session_id"/{s/.*"session_id" *: *"//;/^[A-Za-z0-9_-]*"/!d;s/".*//;p;}') ;;
+  esac
+fi
 case "$sid" in ''|*[!A-Za-z0-9_-]*) exit 0 ;; esac
 list="${XDG_CACHE_HOME:-$HOME/.cache}/symbion/gotchas/$sid"
 [ -s "$list" ] || exit 0
 # What the tool was asked to do, never what it returned: a file's content
 # names other files, and so does an error.
-head=${input%%'"tool_input"'*}
 call=${input#*'"tool_input"'}
-# The answer names the event it answers; hook_event_name and tool_name come
-# before tool_input.
+# The answer names the event it answers.
 case "$head" in
   *PostToolUseFailure*) event=PostToolUseFailure ;;
   *) event=PostToolUse ;;
 esac
 # A subagent's call carries its agent_id (Claude Code 2.1.69 on), and gets
 # its own marks: a row the main agent had got never reached a subagent that
-# went on to edit the file. Read before tool_input, where a file's text
-# cannot put one; with none, the session's marks.
-aid=$(printf '%s' "$head" | sed -n 's/.*"agent_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p')
+# went on to edit the file. With none, the session's marks.
+val agent_id; aid=$_v
+case "$aid" in *[!A-Za-z0-9_-]*) aid= ;; esac
 mark=$list${aid:+.$aid}
 # An edit is matched on the file it edits, not the text it writes, and gets
 # its file's trap once more: a read or a Bash call that only named the file
@@ -180,8 +200,21 @@ nosymbion() {
   printf '%s' "$out$rest"
 }
 case "$call" in *symbion*) call=$(nosymbion "$call") ;; esac
-# Windows sends C:\\proj\\src\\x.py; a row names src/x.py.
-case "$call" in *'\\'*) call=$(printf '%s' "$call" | sed 's#\\\\#/#g') ;; esac
+# Windows sends C:\\proj\\src\\x.py; a row names src/x.py. The first 32 pairs of
+# a call up to 4 KB by builtins, which covers a path or a short command; the rest
+# by sed. Each cut copies the rest of the call: 1,355 pairs in 4 KB took 0.25 s
+# by builtins and 0.07 s by sed under /bin/sh (2026-12-15).
+case "$call" in
+  *'\\'*)
+    _r= _k=0
+    if [ ${#call} -le 4096 ]; then
+      while [ $_k -lt 32 ]; do
+        case "$call" in *'\\'*) _r=$_r${call%%'\\'*}/; call=${call#*'\\'}; _k=$((_k + 1)) ;; *) break ;; esac
+      done
+    fi
+    case "$call" in *'\\'*) call=$(printf '%s' "$call" | sed 's#\\\\#/#g') ;; esac
+    call=$_r$call ;;
+esac
 # Whether the call names file $2 of a repo whose root dir is named $3: at a
 # path boundary, from the root (`cat src/x.py`, `./src/x.py`) or under a dir
 # named as the root is (`/home/u/proj/src/x.py`), or under a linked worktree of
@@ -219,13 +252,19 @@ names() {
 }
 nl='
 '
-tab=$(printf '\t')
-seen=$(cat "$gate" 2>/dev/null)
+# A literal tab: `$(printf '\t')` started a process.
+tab='	'
+# File $1's lines, each after a newline, as _v; a missing file, nothing.
+lines() {
+  _v=
+  { while IFS= read -r _l || [ -n "$_l" ]; do _v=$_v$nl$_l; done < "$1"; } 2>/dev/null
+}
+lines "$gate"; seen=$_v
 # At an edit, a row this reader already got in full comes back as its id. The
 # answer lands after the edit it was for, so a full reprint there steers
 # nothing (the user's call, 2026-11-09).
 shown=
-[ "$gate" = "$mark.seen" ] || shown=$(cat "$mark.seen" 2>/dev/null)
+[ "$gate" = "$mark.seen" ] || { lines "$mark.seen"; shown=$_v; }
 # The words every row shares, said once before the call's first row; and from
 # it, `symbion` or `symbion --dir D` for the ids line below. A builtin: a
 # `cat` here forked on every call (audit, 2026-11-21).
@@ -244,7 +283,7 @@ done < "$list"
 # read-only grep over five source files printed every gotcha on them, and none
 # bore on it (dogfood, 2026-11-20). A call naming one or two prints theirs in full.
 wide=
-[ "$gate" = "$mark.seen" ] && [ "$nf" -gt 2 ] && { wide=1 listed=$(cat "$mark.listed" 2>/dev/null); }
+[ "$gate" = "$mark.seen" ] && [ "$nf" -gt 2 ] && { wide=1; lines "$mark.listed"; listed=$_v; }
 # $hits split once on newlines, globbing off: a cut of one record at a time read
 # all of $hits each time in bash under a UTF-8 locale, and 400 rows took 6.6 s
 # against the 5 s timeout; a `read` from a pipe, byte by byte, cost 2 s on

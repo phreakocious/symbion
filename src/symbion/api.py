@@ -167,8 +167,10 @@ def author_default(store_dir=None) -> str:
     agent sets its marker in the shell it runs commands in, which makes CLI
     attribution self-configuring. Claude comes last: a Codex, a Hermes, an agy
     or a Pi launched from a Claude Code session inherits CLAUDECODE, and the
-    innermost agent is the one writing."""
-    return os.environ.get("SYMBION_AUTHOR") or shell_author(store_dir)
+    innermost agent is the one writing. `@user` reads as `--author @user`:
+    only `add` resolved it, and other verbs stored it (audit, 2026-12-16)."""
+    name = os.environ.get("SYMBION_AUTHOR")
+    return user_author(store_dir) if name == USER else name or shell_author(store_dir)
 
 
 def shell_author(store_dir=None) -> str:
@@ -202,10 +204,9 @@ def gui_author(store_dir=None) -> str:
     not the project's: a project that commits as its agent by design set its
     user.name to the agent's, and the person's answers in the GUI took it
     (dogfood, 2026-11-10). The store's is the clone's identity, a shared
-    store's side."""
-    if os.environ.get("SYMBION_AUTHOR"):
-        return os.environ["SYMBION_AUTHOR"]
-    return user_author(store_dir)
+    store's side. `@user` reads as `--author @user` (audit, 2026-12-16)."""
+    name = os.environ.get("SYMBION_AUTHOR")
+    return name if name and name != USER else user_author(store_dir)
 
 
 # ---- name canonicalization at the I/O boundary ----
@@ -576,12 +577,28 @@ _HINT_CAP = 8
 def no_arc(store_dir, arc_id: str) -> str:
     """A bare miss stopped at the miss (2026-09-22). A near miss gets its
     candidates, otherwise the legal values, and always the verb that lists
-    them. One helper, so every site agrees."""
+    them. One helper, so every site agrees.
+
+    A rename keeps an arc's id (the design spec, 2026-09-04), so a miss is
+    matched against each name as its slug too, and a shown id says its name
+    where the name no longer slugs to it: `arcs: ID` led nobody from a new
+    name back to its id (a GitHub issue, 2026-12-15)."""
     arcs = store.load_arcs(store_dir)
     ids = [a.id for a in arcs]
-    gone = {a.id for a in arcs if a.archived}
-    named = lambda i: f"{i} (archived)" if i in gone else i      # noqa: E731
-    near = difflib.get_close_matches(arc_id, ids, n=3, cutoff=0.65)
+    by_id = {a.id: a for a in arcs}
+
+    def named(i):
+        a = by_id[i]
+        says = [*(["archived"] if a.archived else ()),
+                *([f"named {a.name!r}"] if store._slugify(a.name) != i else ())]
+        return f"{i} ({', '.join(says)})" if says else i
+
+    keys = {}                                   # an id or a name's slug -> the arcs' ids
+    for a in arcs:
+        for k in dict.fromkeys((a.id, store._slugify(a.name))):
+            keys.setdefault(k, []).append(a.id)
+    near = difflib.get_close_matches(store._slugify(arc_id), keys, n=3, cutoff=0.65)
+    near = list(dict.fromkeys(i for k in near for i in keys[k]))
     if near:
         what = f"did you mean {', '.join(map(named, near))}?"
     elif ids:
@@ -1172,9 +1189,9 @@ def undo(ctx: Ctx, note_id: str | None, *, author: str, apply: bool = True) -> d
 def elsewhere(ctx: Ctx) -> bool:
     """The store is another project's (Ctx.followed_owner), and the cwd is in
     neither that project nor the store. A commit from there takes no file but
-    the docs its rows name, new or brought in by this session (docs_brought):
-    a dogfood row's commit from another project took two files a session of
-    the store's own had changed, and its push shipped them (2026-10-31)."""
+    the new docs its rows name and the paths `--take` names: a dogfood row's
+    commit from another project took two files a session of the store's own
+    had changed, and its push shipped them (2026-10-31)."""
     return ctx.followed_owner and not Path.cwd().resolve().is_relative_to(ctx.store_dir)
 
 
@@ -1196,46 +1213,19 @@ def docs_named(ctx: Ctx, keep) -> list[str]:
     return _doc_paths(ctx, filter(store.with_bases(rows, keep), rows))
 
 
-def docs_brought(ctx: Ctx, paths) -> list[str]:
-    """Of `paths` (docs_named), each tracked doc with an uncommitted change that
-    this agent session brought in: the commit that added it took a row of this
-    session naming it. A commit from another project's tree takes that edit, as
-    it took the doc when new: it left a session's edit to its own doc (2026-11-24).
-    Any other edit to a tracked doc is its writer's, maybe half written.
-    # ponytail: a commit's session marks last a week (store._forget_committed),
-    # so a doc brought in before that reads as another writer's.
-    # ponytail: who brought a doc in is known, not who edited it last, so another
-    # session's edit to a doc this session brought in goes in too; telling them
-    # apart needs a per-edit writer, which symbion does not record."""
-    key, s = store.session_key(), ctx.store_dir
-    if not key or not paths:
-        return []
-    mine = {i for i, k in store.sessions(s, committed=True).items() if k == key}
-    # Plumbing: a porcelain diff rewrites the index, and a commit's `git add` beside it refuses.
-    changed = gitref._git(s, "--literal-pathspecs", "diff-index", "--name-only", "-z",
-                          "--no-renames", "HEAD", "--", *paths).stdout.split("\0")
-    out = []
-    for p in (p for p in paths if p in changed):
-        sha = gitref._git(s, "--literal-pathspecs", "log", "-1", "--no-show-signature",
-                          "--diff-filter=A", "--format=%H", "--", p).stdout.strip()
-        rows = sha and store.added_rows(gitref._git(
-            s, "show", "-U0", "--no-renames", "--format=", sha, "--", store.NOTES_FILE,
-            errors="replace", keep=False).stdout)
-        if rows and p in _doc_paths(ctx, [r for r in rows if r.get("id") in mine]):
-            out.append(p)
-    return out
-
-
 def commit(ctx: Ctx, message: str, *, author: str | None = None,
-           everyone: bool = False, wrap: bool = False, as_author: str | None = None) -> bool:
+           everyone: bool = False, wrap: bool = False, as_author: str | None = None,
+           take=()) -> bool:
     """A commit is not off this disk until a push, and a bare `git push`
     needs an upstream: set it here when the store has an origin, so the
     push hint the CLI prints works on the first try. With `author` (the
     GUI), only that author's pending rows go in, and the new docs/ files
     they name: a doc saved from the GUI had no other way in. With `everyone`,
     every row and file; else the caller's own rows (store.own_rows) and every
-    file, or from another project (`elsewhere`) the docs/ files they name that
-    are new or that this session brought in (docs_brought). `as_author`
+    file, or from another project (`elsewhere`) the new docs/ files they name
+    and the store paths in `take` (`commit --take`, checked by the CLI): an
+    edit to a tracked file goes in only when named, as symbion cannot tell
+    who made it. The GUI's commit takes no `take`. `as_author`
     (`commit --author`) takes that author's rows no agent session wrote as well
     as the caller's. `wrap` marks the caller's session's end: the message is the
     next session's handoff."""
@@ -1245,7 +1235,7 @@ def commit(ctx: Ctx, message: str, *, author: str | None = None,
     docs = docs_named(ctx, keep) if named else []
     ok = store.commit(ctx.store_dir, message, ctx.cfg, keep=keep, files=not named,
                       wrap=(author or author_default(ctx.store_dir)) if wrap else None,
-                      paths=docs, edits=() if author else docs_brought(ctx, docs))
+                      paths=docs, edits=() if author else tuple(take))
     gitref.set_upstream(ctx.store_dir)
     return ok
 

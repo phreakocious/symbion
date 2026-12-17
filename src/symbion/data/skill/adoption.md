@@ -39,6 +39,13 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
    - a folder beside the repo that belongs to the project but sits outside
      it, which a tracked file comes from with nothing in the repo saying so.
 
+   A project renamed, or carved from another, keeps sources under each earlier
+   name (the git log or the README gives it): look in each place, and run each
+   sweep below, under every name. Claude Code names a memory folder by its
+   path with each character that is not a letter or a digit as `-`, so a
+   name's folder is `ls -d ~/.claude/projects/*-"$(printf %s NAME | tr -c
+   'A-Za-z0-9' -)"` (`my_app.v2` is `*-my-app-v2`).
+
    Several of these sit outside the repo. A sandbox that reads only the
    workspace (Antigravity's auto mode) refuses them, and zsh reports a glob
    it cannot read, such as `../*-notes`, as `no matches found`: run those
@@ -60,13 +67,14 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
    ```bash
    for s in ../*-notes; do
      [ -f "$s/notes.jsonl" ] || { printf '%s: not a store\n' "$s"; continue; }
-     n=$(symbion --dir "$s" list --all --grep '<name>|<host>' --json | jq length)
+     n=$(symbion --dir "$s" list --all --grep '\b(<name>|<host>)\b' --json | jq length)
      printf '%s: %s\n' "$s" "${n:-failed, see above}"
    done
    ```
 
-   The bootstrap reads each store that answers non-zero without `--json`: an
-   entry there that belongs here comes over with that entry as its source. The
+   The bootstrap reads each store that answers non-zero without `--json`. An
+   entry there that names this project comes over, with that entry as its
+   source; one that only shares a file name with this repo stays where it is. The
    second lists the sibling paths tracked files name, absolute and relative,
    and the siblings that share the repo's name. A `../` path is relative to
    its file. That sweep counts per file: read one file's lines with
@@ -196,7 +204,10 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
      commit message is the handoff (`wrap.md`). With continuity 0.21.0 or
      later, sessions end with `/wrap -j`, which writes no handoff file. With an
      older continuity the file stays, its open-threads section replaced by one
-     naming this store and the commands that read it.
+     naming this store and the commands that read it. When it goes a week
+     unchanged before a wrap, the session-start summary names it. If the user
+     says no tool writes it now, its items go in, and the file is retired as
+     above.
    - **Claude Code auto-memory** (`~/.claude/projects/<slug>/memory/`), where
      the project uses it. The bootstrap copies migrated topic files to
      `<store>/archive/claude-memory/`, puts them on the delete list, and

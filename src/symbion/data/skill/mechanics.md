@@ -107,7 +107,9 @@ the summary below reads the local store`).
    parked, then `; N open in arcs` when arcs hold any, and `; N parked` when
    any open entry is parked. `, N with no due date (oldest 40d: list --kind idea
    --undated)` follows when some have no date: no session start shows such an
-   entry of yours. A parked entry and an entry in an arc are not
+   entry of yours. `; N pending pre-registrations with no due date (oldest 20d:
+   list --kind prediction --undated)` follows when an open pre-registration has
+   none, for the same reason. A parked entry and an entry in an arc are not
    in the per-kind counts, so each says so in its brackets (`[idea,
    parked]`, `[task, arc release]`). `arc todo` on a phased arc labels a box with
    its phase, `[task, doing]`.
@@ -145,14 +147,20 @@ the summary below reads the local store`).
     an entry with a due date, a parked entry, a pre-registration, a starred
     entry, one waiting on you, an arc's box, and one an open question cites,
     until the question closes.
-    The line names the ways out, and asks for a check of each and a plan once
-    the user's first task is done, or at the wrap.
+    Once the user's first task is done, or at the wrap, the line asks for a
+    check of each one listed: one that is done or a twin is resolved, and the
+    rest go to the user in one plan, with the ways out it names, added to an
+    earlier plan question while one is open.
 11. What is not yet in the store's git, any unreadable line, and the command
     that fixes each.
 12. `last wrap by <author>, <age>, N commits since: <first line>`, and the
     rest of that wrap's commit message below it: the previous session's
     handoff. `since the wrap:` under it names each entry the handoff cites
     that changed after the wrap, with what changed and who changed it.
+    `NEXT_SESSION.md here was last changed DATE` follows when this worktree
+    holds that file and it last changed a week or more before the wrap: ask
+    the user whether a tool still writes it before step 7 of `adoption.md`
+    retires it.
 13. In a shared store, a line for each other side that wrote since your side's
     last wrap, up to 3: `other side, NAME: 7 rows and 1 wrap since your last
     wrap: symbion list --side NAME --since wrap`. With no wrap by your side, it
@@ -258,7 +266,8 @@ your view of the store changes when you run `symbion pull`.
 A terminal gets columns: the id's last 10 characters (which `show` takes), the
 age, a `○`/`✓` status mark, the kind, the target, tags, a ref count, and one
 body line cut to fit. A pipe, which scripts and agents read, gets the plain
-line; in a shared store, the plain line of an entry the other side raised ends with
+line, which shows three refs and counts the rest (`--full`, `show` and `--json`
+give every ref); in a shared store, the plain line of an entry the other side raised ends with
 `side=NAME`. Bodies are markdown: `list --full`, `show` and `context` render them at
 a terminal and print them as written on a pipe; a plain `list` page and
 `summary` flatten each to one clipped line. Under `list --grep`, an entry whose
@@ -273,7 +282,10 @@ A write prints its id on stdout and its notes on stderr. Where one pipe takes
 both, as in an agent's shell (not on Windows or OpenBSD, whose pipes carry no
 file id), the id prints last, and its line counts the notes
 above it, the `not committed` line aside: `20261126-160744-202532-189  (2 lines
-of notes above)`. Read them: `2>&1 | tail -1` keeps the id's line alone. A
+of notes above)`. Read them: `2>&1 | tail -1` keeps the id's line alone. In an
+agent session the line adds ``: `symbion notes` prints them again``, and
+`symbion notes` prints the notes of each write since it last ran, each under
+its id, then clears them. A
 warning, a note that the write stored or did other than what was typed, or
 that the stored entry is likely wrong, prints on that line itself, not above
 it: `20261201-120000-123456-abc  note: git does not know commit 'deadbee' here;
@@ -293,9 +305,10 @@ store, or a tail two entries share, names no entry.
 (with no session, your author's), and every changed file in the store;
 `--author NAME` takes NAME's entries that no agent session wrote too. From
 another project's tree (`--dir` or `$SYMBION_DIR` from outside the store's project) it takes no
-file but `arcs.jsonl` and the docs those entries name that are new or first
-committed by this session, and names each file it left. Such a doc's edit goes
-in whoever made it: symbion knows who brought a doc in, not who edited it last. An edit of another session's uncommitted entry brings that entry into
+file but `arcs.jsonl`, the docs those entries name that no commit holds yet, and each file
+`--take PATH` names, and names the first three files it left, on the output's last line too;
+`--dry-run` lists each. symbion
+cannot tell who made an edit, so an edit goes in only when you name it, whole. An edit of another session's uncommitted entry brings that entry into
 your commit: a
 commit never holds an edit without the version it edits. Its
 commit message ends with a `Rows: claude 3` trailer naming them by author. When

@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import time
 
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
@@ -442,6 +443,28 @@ def test_the_parked_count_names_those_with_no_due_date_and_the_oldest(tmp_path, 
         store.supersede(tmp_path, store.chain_tips(store.load(tmp_path))(n.id).id, due="2026-12-01")
     d = summary.summary(tmp_path, cfg, _now=t0 + timedelta(days=12, hours=1))
     assert summary.render_summary(d).splitlines()[0].endswith("; 3 parked")
+
+
+def test_the_header_counts_pending_pre_registrations_with_no_due_date(tmp_path):
+    """A pending pre-registration with no due date never opens the summary,
+    and one that closes on a count sat pending for over two months under
+    '+N more open' (2026-12-04). The header counts them, ages the
+    oldest, and names the list that shows them."""
+    cfg = Config(project_root=tmp_path)
+    t0 = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    p = {"type": "project", "name": None}
+    for body, due, days in (("after the tenth release", None, 0), ("by the cut", "2026-12-01", 2),
+                            ("on the next box", None, 5)):
+        store.add(tmp_path, kind="prediction", target=p, body=body, checked="the count",
+                  status="open", due=due, created_at=(t0 + timedelta(days=days)).isoformat())
+    store.add(tmp_path, kind="prediction", target=p, body="judged", checked="the run",
+              status="resolved", result="held", created_at=(t0 - timedelta(days=9)).isoformat())
+    d = summary.summary(tmp_path, cfg, _now=t0 + timedelta(days=20, hours=1))
+    assert (d["prereg_undated"], d["prereg_undated_days"]) == (2, 20)
+    assert summary.render_summary(d).splitlines()[0].endswith(
+        "; 2 pending pre-registrations with no due date (oldest 20d: "
+        "list --kind prediction --undated)")
+    assert summary.empty_summary()["prereg_undated"] == 0
 
 
 def test_summary_open_counts_rows_outside_arcs_only(tmp_path):
@@ -1073,6 +1096,22 @@ def test_one_link_that_adds_above_and_below_gets_a_seam_at_each_end():
     assert summary.seams(by_id, head) == [(3, "sam", "2026-10-02T00:00:00+00:00", False, False)]
 
 
+def test_clip_reads_a_head_and_the_whole_text_when_the_head_flattens_short():
+    """clip strips emphasis from a head of the text, not the whole body: an
+    entry with dozens of amendments cost the summary 0.2 s (2026-12-10). A
+    head that flattens under the limit, a run of blank lines, reads it all."""
+    assert summary.clip("**bold** " + "word " * 5000, 20) == "bold word word word…"
+    assert summary.clip("a" + "\n" * 5000 + "tail words", 100) == "a tail words"
+    # a `*` cut off from the word after it at the head's end read as a closing
+    # one, and dropped an earlier opening star (audit, 2026-12-16)
+    n = 60
+    lead = "call f(*args) with the list; "
+    fill = ("word " * 16 * n)[:16 * n + 1000 - len(lead) - 2]
+    for gap in ("", " "):           # the star at the head's last char, and one char on
+        body = lead + fill + gap + "x*y and more text after the cut " * 3
+        assert summary.clip(body, n).startswith("call f(*args) with"), gap
+
+
 def test_summary_names_the_last_wrap_and_the_repo_commits_since(tmp_path):
     """A wrap's commit message is the handoff: at session start the next
     session reads its gist and paragraph, who wrapped, how long ago, and how
@@ -1109,6 +1148,54 @@ def test_summary_names_the_last_wrap_and_the_repo_commits_since(tmp_path):
     assert "Rows:" not in text and "Wrap:" not in text
     assert summary.empty_summary()["wrap"] is None
     assert w["changed"] == []
+
+
+def test_a_handoff_file_older_than_the_last_wrap_is_named(tmp_path, monkeypatch):
+    """An adoption under an older handoff tool left NEXT_SESSION.md in the
+    repo, and with nothing rewriting it, it held items no entry held for two
+    months (2026-12-01, 12-05). The summary names this worktree's file when
+    it last changed a week or more before the last wrap. Changed after that,
+    a tool still keeps it. A linked worktree reads its own file, not the main
+    one's, and a [repos] store, whose wrap may be another repo's, none. Read
+    from another repo (`--dir`), the line said `here` of the store's project's
+    file (audit, 2026-12-16): none there either."""
+    r, wt = tmp_path / "p", tmp_path / "wt"
+    r.mkdir()
+    wt.mkdir()
+    monkeypatch.chdir(r)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(r)], check=True)
+    cfg = Config(project_root=r)
+    s = tmp_path / "store"
+    store.ensure_store(s)
+    store.add(s, kind="note", target={"type": "project", "name": None}, body="x", author="ada")
+    h = r / "NEXT_SESSION.md"
+    h.write_text("- an open item\n")
+    old = time.time() - 10 * 86400
+    os.utime(h, (old, old))
+    assert summary.summary(s, cfg)["handoff_file"] is None, "no wrap yet: nothing to compare"
+    assert store.commit(s, "the gist", cfg, wrap="ada")
+    d = summary.summary(s, cfg)
+    assert d["handoff_file"]["changed"][:10] == time.strftime("%Y-%m-%d", time.gmtime(old))
+    assert "NEXT_SESSION.md here was last changed " in summary.render_summary(d)
+    elsewhere = tmp_path / "other"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert summary.summary(s, cfg)["handoff_file"] is None, "another repo's file is not here"
+    monkeypatch.chdir(wt)
+    assert summary.summary(s, Config(project_root=r, work_root=wt))["handoff_file"] is None, \
+        "the main worktree's file is not this worktree's"
+    (wt / "NEXT_SESSION.md").write_text("- another\n")
+    os.utime(wt / "NEXT_SESSION.md", (old, old))
+    assert summary.summary(s, Config(project_root=r, work_root=wt))["handoff_file"]
+    monkeypatch.chdir(r)
+    assert summary.handoff_file(Config(project_root=r, repos={"p": r}),
+                                {"at": d["wrap"]["at"]}) is None, "a [repos] store: none"
+    for ago in (0, 6 * 86400):              # rewritten at the wrap, or 6 days before it
+        os.utime(h, (time.time() - ago,) * 2)
+        assert summary.summary(s, cfg)["handoff_file"] is None, ago
+    h.unlink()
+    assert summary.summary(s, cfg)["handoff_file"] is None
+    assert summary.empty_summary()["handoff_file"] is None
 
 
 def test_the_wrap_marks_each_entry_it_cites_that_changed_after_it(tmp_path, monkeypatch):
@@ -1253,6 +1340,9 @@ def test_untouched_names_the_oldest_by_active_days_up_to_its_cap(tmp_path):
     assert f"{len(ids)} open entries untouched for 5 or more active days (days anyone wrote an " \
            f"entry here), the oldest {summary.UNTOUCHED_CAP} below: once" in text, \
         "`check each` is the rows printed, not the count"
+    # A wrap read "check each" as the count too, and checked only that many (2026-11-26).
+    assert "check each listed against the repo and the store: resolve one that is done or a " \
+           "twin, citing what settled it; ask the user about the rest in one plan: " in text, text
 
 
 def test_untouched_renders_its_ways_out_with_the_stores_parked_kind(tmp_path):
@@ -1261,11 +1351,16 @@ def test_untouched_renders_its_ways_out_with_the_stores_parked_kind(tmp_path):
     text = summary.render_summary(summary.summary(tmp_path, cfg))
     assert "1 open entry untouched for 5 or more active days (days anyone wrote an entry " \
            "here): once the user's first task is done, or at the wrap, check it against the repo " \
-           "and the store, then suggest a plan" in text, text
+           "and the store: resolve it if it is done or a twin, citing what settled it; else ask " \
+           "the user, in a plan: park until a date, " in text, text
     assert "symbion supersede ID --kind idea --due DATE" in text
     # still valid but waiting on something: a resolved "keep these" left them
     # untouched, and the summary asked again each session (2026-10-26)
     assert "a date to come back to it, `symbion supersede ID --due DATE`" in text
+    # An open plan question takes its entries off this list, so the next wrap's plan
+    # would be a second question; plans piled up unanswered once (2026-11-04 to 11-12).
+    assert "or the work, if it still stands. While an earlier plan question is open, add " \
+           "to it (`symbion supersede ID --append`), not a second one" in text, text
     assert f"  untouched {summary.UNTOUCHED_DAYS} active days [task] item:old  old work  {t}" in text
     # a person at a terminal reads what it shows, not what an agent should do
     person = summary.render_summary(summary.summary(tmp_path, cfg), person=True)
@@ -1281,6 +1376,7 @@ def test_untouched_offers_no_park_in_a_store_with_no_parked_kind(tmp_path):
     _untouched_store(tmp_path, summary.UNTOUCHED_DAYS)
     text = summary.render_summary(summary.summary(tmp_path, cfg))
     assert "untouched for" in text and "--kind" not in text, text
+    assert "in a plan: a date to come back to it, " in text, text
 
 
 def test_a_row_waiting_on_the_reader_past_its_cap_is_counted_there_alone(tmp_path, monkeypatch):
