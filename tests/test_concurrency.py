@@ -1,9 +1,11 @@
 """The lock must span the whole read-modify-write, not just the write.
 
-These fail against an implementation that loads outside the lock.
-That is exactly why they are worth writing: the harness issues parallel tool
-calls, so several symbion processes in one message is the normal case."""
+The harness issues parallel tool calls, so several symbion processes in one
+message is the normal case. The append race below fails with no lock; the
+pool tests fail against an implementation that loads outside the lock, and
+the fork test is guarded by supersede's fast-forward as well."""
 import multiprocessing as mp
+import threading
 import pytest
 from symbion import store
 
@@ -21,6 +23,41 @@ def test_concurrent_supersede_does_not_fork_the_chain(tmp_path):
         pool.map(_supersede, [(str(tmp_path), a.id)] * 2)
     hs = store.heads(store.load(tmp_path))
     assert len(hs) == 1, f"chain forked into {len(hs)} heads"
+
+
+@pytest.mark.skipif(store.fcntl is None, reason="the seam is flock; Windows locks with msvcrt")
+def test_an_append_that_waited_on_the_lock_keeps_the_one_before_it(tmp_path, monkeypatch):
+    """A stale read loses an update: two appends that both read v1 leave the
+    head with one of them. A parks between its read and its write, inside
+    the lock; it goes on only once B reaches the lock, or has written."""
+    a = store.add(tmp_path, kind="note", target={"type": "project", "name": None}, body="v1")
+    in_window, go, b_waits = threading.Event(), threading.Event(), threading.Event()
+    rewrite, flock = store._rewrite_notes_unlocked, store.fcntl.flock
+
+    def parked(*args, **kw):
+        if threading.current_thread() is first:
+            in_window.set()
+            assert go.wait(10)
+        return rewrite(*args, **kw)
+
+    def seen(fd, op):
+        if threading.current_thread() is second and op == store.fcntl.LOCK_EX:
+            b_waits.set()
+        return flock(fd, op)
+    monkeypatch.setattr(store, "_rewrite_notes_unlocked", parked)
+    monkeypatch.setattr(store.fcntl, "flock", seen)
+    first = threading.Thread(target=store.supersede, args=(tmp_path, a.id), kwargs={"append_body": "from A"})
+    second = threading.Thread(target=store.supersede, args=(tmp_path, a.id), kwargs={"append_body": "from B"})
+    first.start()
+    assert in_window.wait(10)
+    second.start()
+    while not b_waits.is_set() and second.is_alive():      # at the lock, or (with none) written
+        b_waits.wait(0.01)
+    go.set()
+    first.join(10)
+    second.join(10)
+    (head,) = store.heads(store.load(tmp_path))
+    assert "from A" in head.body and "from B" in head.body, head.body
 
 
 def _create(args):

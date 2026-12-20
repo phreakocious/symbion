@@ -210,6 +210,26 @@ def test_reconcile_reads_each_repos_renames_alone(ws, sym):
         {"net": "renamed", "app": "stale"}
 
 
+def test_a_missing_repos_renames_leave_reconcile_of_the_others_alone(ws, sym):
+    """A `[renames]` entry for a repo this machine lacks ran its git log in
+    no repo, and reconcile failed for an arc that never touched it."""
+    assert sym("arc", "create", "--name", "x", "--scope", "net")[0] == 0
+    aid = store.load_arcs(ws / "work-notes")[0].id
+    assert sym("add", "task", "--target", "net:main.tf", "--arc-id", aid)[0] == 0
+    _git(ws / "tf-net", "mv", "main.tf", "network.tf")
+    _commit(ws / "tf-net", "rename")
+    (ws / "work-notes" / "symbion.toml").write_text(
+        TOML + 'dns = "../tf-dns"\n[renames]\nnet = "git"\ndns = "git"\n')
+    rc, out, err = sym("arc", "reconcile", aid, "--json")
+    assert rc == 0, err
+    assert [r["status"] for r in json.loads(out)] == ["renamed"]
+    # an arc on the missing repo is refused, never read as stale
+    store.add_many(ws / "work-notes", [{"kind": "task", "body": "x", "arc_id": aid,
+                                         "target": {"type": "dns", "name": "main.tf"}}])
+    rc, out, err = sym("arc", "reconcile", aid, "--json")
+    assert rc == 1 and "not on this machine" in err, err
+
+
 def test_a_listed_repo_this_machine_lacks_refuses_writes_and_reads(ws, sym):
     """A write on its type is refused, naming the path; its rows still read."""
     (ws / "work-notes" / "symbion.toml").write_text(TOML + 'dns = "../tf-dns"\n')
@@ -258,11 +278,10 @@ def _write(sym, ws, how, name, at):
         p.write_text(json.dumps({"kind": "note", "target": f"file:{name}", "body": "x"}) + "\n")
         return sym("add", "--from-json", str(p), at=at)
     nid = sym("add", "note", "--target", "item:y", "--body", "y", at=at)[1].strip()
-    flag = "--add-ref" if how == "add-ref" else "--ref"
-    return sym("supersede", nid, flag, f"file:{name}", at=at)
+    return sym("supersede", nid, "--add-ref", f"file:{name}", at=at)    # --ref is its alias
 
 
-@pytest.mark.parametrize("how", ["target", "ref", "json", "add-ref", "set-ref"])
+@pytest.mark.parametrize("how", ["target", "ref", "json", "add-ref"])
 def test_file_meets_the_rule_through_every_write_input(ws, sym, how):
     rc, out, err = _write(sym, ws, how, "main.tf", X)
     assert rc == 0, err
@@ -348,6 +367,12 @@ def test_one_batch_lands_file_rows_in_each_repo_that_holds_them(ws, sym):
     assert rc == 0, err
     assert _objs(ws) == {("ansible", "site.yml"), ("app", "outputs.tf"),
                          ("net", "modules/vpc/main.tf")}
+    # a name no catalog holds yet: the batch's own earlier row names its repo
+    p.write_text("".join(json.dumps({"body": f"new {i}", "kind": "note", "target": t}) + "\n"
+                         for i, t in enumerate(("file:./tf-app/new.tf", "file:new.tf"))))
+    rc, out, err = sym("add", "--from-json", str(p), at=None)
+    assert rc == 0, err
+    assert [o for o in _objs(ws) if o[1] == "new.tf"] == [("app", "new.tf")], _objs(ws)
 
 
 def test_the_store_refuses_a_file_ref_the_rule_missed(ws, sym, monkeypatch):
@@ -368,6 +393,8 @@ def test_a_row_written_before_repos_keeps_its_file_ref_through_an_edit(ws, sym):
     (s / "symbion.toml").write_text(TOML)
     rc, out, err = sym("supersede", nid.strip(), "--body", "edited")
     assert rc == 0, err
+    (head,) = [n for n in _heads(ws) if n.id == nid.strip()]
+    assert store.Target("file", "main.tf") in head.refs, head.refs
 
 
 def test_file_skips_a_listed_repo_this_machine_lacks(ws, sym):
@@ -497,9 +524,9 @@ def test_unmerged_asks_each_repo_for_its_own_shas(ws, monkeypatch):
     assert gitref.unmerged(api.resolve().cfg, [fix]) == {fix: "fix"}
 
 
-def _check(sym, target, at="tf-net"):
+def _check(sym, target, at="tf-net", result="clean"):
     rc, out, err = sym("add", "check", "--target", target, "--checked", "plan",
-                       "--result", "clean", at=at)
+                       "--result", result, at=at)
     assert rc == 0, err
     return out.strip()
 
@@ -562,12 +589,17 @@ def test_resolving_a_prediction_stamps_its_targets_repo(ws, sym):
     assert (prov["repo"], prov["sha"]) == ("net", head)
 
 
-def test_a_check_on_a_missing_repo_names_its_path(ws, sym):
-    """A check on a missing repo is refused, naming its path."""
-    (ws / "work-notes" / "symbion.toml").write_text(TOML + 'dns = "../tf-dns"\n')
-    rc, out, err = sym("add", "check", "--target", "dns:main.tf", "--checked", "c",
-                       "--result", "r")
-    assert rc == 1 and "'dns' is listed under [repos] at" in err, err
+def test_resolving_a_prediction_on_a_repo_gone_missing_names_its_path(ws, sym):
+    """An add on a missing repo is refused as its name resolves, before any
+    stamp. A prediction written while its repo was here reaches the stamp's
+    own refusal at resolve."""
+    rc, nid, err = sym("add", "prediction", "--target", "app:main.tf", "--checked", "plan",
+                       "--body", "clean")
+    assert rc == 0, err
+    (ws / "tf-app").rename(ws / "tf-app-gone")
+    rc, out, err = sym("resolve", nid.strip(), "--result", "clean")
+    assert rc == 1 and "'app' is listed under [repos] at" in err, err
+    assert "a check on it is stamped with its HEAD" in err, err
 
 
 def test_the_summary_names_the_store_its_repos_and_where_you_stand(ws, sym):
@@ -660,6 +692,8 @@ def test_rename_takes_both_names_or_neither_and_then_another_type(ws, sym):
     assert rc == 2 and "--to-type" in err, err
     rc, out, err = sym("rename", "main.tf", "--type", "net")
     assert rc == 2 and "OLD and NEW" in err, err
+    rc, out, err = sym("rename", "main.tf", "--type", "net", "--to-type", "app")
+    assert rc == 2 and "OLD and NEW" in err, err      # not a retype of every row
 
 
 def test_rename_moves_a_short_commit_onto_the_full_id_of_its_repo(ws, sym):
@@ -762,10 +796,11 @@ def test_a_scope_reads_each_repos_head_once(ws, sym, monkeypatch):
     that repo's HEAD once a row: a home page of 200 took 2.07 s against
     0.16 s (2026-10-14). Inside `heads_once` each repo's HEAD is read
     once; outside one every read is fresh, so a commit between reads shows."""
-    for _ in range(3):
-        _check(sym, "app:main.tf", at="tf-net")
+    for i in range(3):                  # a result each: a twin writes nothing
+        _check(sym, "app:main.tf", at="tf-net", result=f"clean {i}")
     monkeypatch.chdir(ws / "tf-net")
     ctx, rows = api.resolve(), _heads(ws)
+    assert len(rows) == 3
     head, real, reads = gitref.head_sha(ctx.cfg), gitref.head_sha, []
     monkeypatch.setattr(gitref, "head_sha", lambda cfg: reads.append(1) or real(cfg))
     with gitref.heads_once():

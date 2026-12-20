@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import time
 
@@ -65,8 +66,16 @@ def test_full_lifts_the_caps(tmp_path):
     for i in range(25):
         store.add(tmp_path, kind="bug", target={"type": "item", "name": f"a{i}"},
                   tags=["priority"])
+    # past the heads and arcs caps too: starred rows alone reached only one cap
+    for i in range(summary.HEAD_CAP + 3):
+        store.add(tmp_path, kind="bug", target={"type": "item", "name": f"b{i}"}, body="b")
+    for i in range(summary.ARC_CAP + 2):
+        store.create_arc(tmp_path, f"arc {i}", "", "item")
+    capped = summary.summary(tmp_path, cfg)
+    assert (len(capped["heads"]), len(capped["arcs"])) == (summary.HEAD_CAP, summary.ARC_CAP)
     data = summary.summary(tmp_path, cfg, full=True)
     assert len(data["priority"]) == 25
+    assert (len(data["heads"]), len(data["arcs"])) == (summary.HEAD_CAP + 3, summary.ARC_CAP + 2)
 
 
 def test_a_null_status_row_leaves_the_open_count_and_is_reported(tmp_path):
@@ -727,7 +736,8 @@ def test_arc_rows_carry_an_age(tmp_path):
     data = summary.summary(tmp_path, cfg, _now=created + timedelta(days=12, hours=3))
     row = data["arcs"][0]
     assert row["created_at"] == a.created_at and row["age_days"] == 12
-    assert "12d" in summary.render_summary(data).splitlines()[1]
+    line = summary.render_summary(data).splitlines()[1]
+    assert re.search(r"\s12d\s", line.split("(last change")[0]), line   # the column, not the change
     assert summary.summary(tmp_path, cfg)["arcs"][0]["age_days"] == 0
 
 
@@ -747,7 +757,8 @@ def test_arc_rows_say_when_the_arc_last_changed(tmp_path):
     assert summary.render_summary(data).splitlines()[1].endswith("(last change today)")
 
 
-def test_age_days_reads_an_offset_free_stamp_as_local():
+def test_age_days_reads_an_offset_free_stamp_as_local(east_of_utc):
+    """Read as UTC, 9 hours east, the stamp is 20:00 local: a day younger."""
     from datetime import datetime, timedelta
     now = datetime(2026, 9, 20, 12, 0).astimezone()
     assert summary.age_days("2026-09-18T11:00:00", now) == 2
@@ -773,9 +784,10 @@ def test_every_elided_line_names_the_flag_that_lifts_it():
     --json` and back (reported 2026-09-22 from an adopting project). list's
     own header already says `(--all)`; the summary uses the same idiom."""
     d = summary.empty_summary()
-    d.update(arcs_elided=3, priority_elided=2, heads_elided=21)
-    elided = [l for l in summary.render_summary(d).splitlines() if " more" in l]
-    assert len(elided) == 3, elided
+    keys = [k for k in d if k.endswith("_elided")]
+    d.update({k: 2 for k in keys})          # every block that can elide
+    elided = [l for l in summary.render_summary(d).splitlines() if re.match(r"\s*\+\d+ more", l)]
+    assert len(elided) == len(keys), elided
     assert all(l.endswith("(--full)") for l in elided), elided
 
 
@@ -852,6 +864,16 @@ def test_open_preregistrations_are_not_pushed_off_by_newer_rows(tmp_path):
     assert kinds == ["prediction"] * 3 + ["bug"] * summary.HEAD_CAP
     assert data["heads_elided"] == 2
     assert "+2 more open (--full)" in summary.render_summary(data)
+
+
+def test_heads_written_in_one_second_read_newest_first_by_file_order(tmp_path):
+    """A batch writes its rows in one second. Gathered kind by kind, they
+    were listed in the [kinds] table's order, not the order written."""
+    cfg = Config(project_root=tmp_path)
+    for kind in ("task", "bug"):            # bug written last, and listed before task in [kinds]
+        store.add(tmp_path, kind=kind, target={"type": "item", "name": kind}, body=kind,
+                  created_at="2026-01-10T12:00:00+00:00")
+    assert [h["kind"] for h in summary.summary(tmp_path, cfg)["heads"]] == ["bug", "task"]
 
 
 def test_a_kind_the_header_counts_cannot_be_missing_from_the_heads(tmp_path):
@@ -989,7 +1011,8 @@ def test_seams_mark_where_each_append_and_prepend_joins_the_heads_body():
     got = summary.seams(by_id, head)
     assert got == [(5, "kim", "2026-10-03T00:00:00+00:00", True, False),
                    (9, "sam", "2026-10-02T00:00:00+00:00", False, False)]
-    assert [head.body[a:b] for a, b in pairwise([0, 5, 9, None])] == \
+    cuts = sorted(at for at, *_ in got)
+    assert [head.body[a:b] for a, b in pairwise([0, *cuts, None])] == \
         ["top\n\n", "lead", "\n\nmore"]
 
 
@@ -1066,6 +1089,9 @@ def test_an_edit_that_also_writes_a_paragraph_below_gets_a_seam_before_it():
                                     ("sam", "one two three\n\nthe end of it"))) == []
     assert summary.seams(*_versions(("ada", "one two three\n\nthe end ned"),
                                     ("sam", "one two three\n\nthe end end"))) == []
+    # one line below it is no paragraph of its own either
+    assert summary.seams(*_versions(("ada", "one two three four\n\nteh end of it"),
+                                    ("sam", "one two three four\n\nthe end of it\nand a line"))) == []
     # The text below an earlier seam rewritten: the new seam takes its place.
     by_id, head = _versions(("ada", "one two three"), ("sam", "one two three\n\nfour five six"),
                             ("kim", "one two three\n\nseven eight nine"))
@@ -1228,6 +1254,34 @@ def test_the_wrap_marks_each_entry_it_cites_that_changed_after_it(tmp_path, monk
     assert f"    since the wrap: {q[-10:]} resolved by human" in summary.render_summary(d)
 
 
+def test_the_wrap_mark_names_a_park_or_a_kind_change_first(tmp_path, monkeypatch):
+    """A handoff's box moved from task to idea, out of its arc, and the mark
+    read only `added to`, so the reader had to `show` it (2026-12-16). A
+    move to a parked kind reads `parked as KIND`, any other kind change
+    `kind changed to KIND`, before what happened to the body."""
+    r = tmp_path / "p"
+    r.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(r)], check=True)
+    cfg = Config(project_root=r)
+    s = tmp_path / "store"
+    store.ensure_store(s)
+
+    def add(kind, body):
+        return store.add(s, kind=kind, target={"type": "project", "name": None},
+                         body=body, author="agent").id
+    a, b, c = add("task", "box a"), add("task", "box b"), add("note", "fact c")
+    assert store.commit(s, f"Next: {a[-10:]}, {b[-10:]}, {c[-10:]}", cfg, wrap="agent")
+    clock = (f"2099-01-01T00:00:{i:02d}+00:00" for i in range(60))
+    monkeypatch.setattr(store, "_now_iso", lambda: next(clock))
+    store.supersede(s, a, author="agent", kind="idea", append_body="parked: later")
+    store.supersede(s, b, author="agent", kind="bug")
+    store.supersede(s, c, author="agent", kind="decision", tags=["x"])
+    d = summary.summary(s, cfg)
+    assert [(x["id"], x["what"]) for x in d["wrap"]["changed"]] == [
+        (a[-10:], "parked as idea, added to"), (b[-10:], "kind changed to bug"),
+        (c[-10:], "kind changed to decision, tags changed")]
+
+
 def test_a_question_prints_its_options_under_its_row(tmp_path):
     """A question's answers are data (the user, 2026-10-16), so the body no
     longer names its default in its first 100 characters: the row prints
@@ -1286,9 +1340,12 @@ def test_a_touch_restarts_the_count(tmp_path, monkeypatch):
     assert summary.summary(tmp_path, cfg)["untouched"] == []
 
 
-def test_untouched_leaves_out_what_another_block_or_the_date_covers(tmp_path):
+def test_untouched_leaves_out_what_another_block_or_the_date_covers(tmp_path, monkeypatch):
     """Starred, due-dated, waiting on the reader, an arc's box, parked, and a
-    pre-registration each have a block or a date that already reaches them."""
+    pre-registration each have a block or a date that already reaches them.
+    The clock stops a month before the due date: once the real one came
+    within 7 days of it, the row sat in the due block and no date rule ran."""
+    monkeypatch.setenv("SYMBION_NOW", "2026-11-01T12:00:00+00:00")
     cfg = Config(project_root=tmp_path)
     act = store.create_arc(tmp_path, "x", "", "item")
 
@@ -1444,7 +1501,7 @@ def test_a_cycled_chain_cited_by_an_open_question_keeps_the_summary(tmp_path):
               supersedes="20261028-000000-000001-aaa")
     q = store.add(tmp_path, kind="question", target=project, body="what of 000001-aaa?",
                   status="open")
-    assert "question" in summary.summary(tmp_path, cfg)["open"]
+    assert summary.summary(tmp_path, cfg)["open"]["question"] == 1
     assert summary.links(store.load(tmp_path), q) == []
 
 

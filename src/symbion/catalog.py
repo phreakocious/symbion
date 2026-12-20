@@ -523,10 +523,11 @@ def rename_map(cfg, target_type: str) -> dict:
     `renames[target_type] == "git"` uses git rename-detection history;
     any other value is a shell command producing tab-separated
     'old<TAB>new' lines, run the same bounded way as every other
-    configured command. Unconfigured or a failing command yields {} —
-    every target then falls through to `stale` in reconcile, never a guess."""
+    configured command. Unconfigured, a failing command or a listed repo
+    this machine lacks yields {} — every target then falls through to
+    `stale` in reconcile, never a guess."""
     spec = cfg.renames.get(target_type)
-    if not spec:
+    if not spec or cfg.missing(target_type):
         return {}
     cfg = cfg.for_type(target_type)
     if spec == "git":

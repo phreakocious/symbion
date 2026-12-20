@@ -107,7 +107,8 @@ def test_supersede_fast_forwards_a_stale_old_id_to_the_live_tip(tmp_path):
     tip, not fork off the original id a second time."""
     a = store.add(tmp_path, kind="bug", target={"type": "project", "name": None})
     b = store.supersede(tmp_path, a.id, status="resolved")
-    c = store.supersede(tmp_path, a.id, body="second correction")
+    # the head keeps a's id, so only the kept version's id is stale
+    c = store.supersede(tmp_path, b.supersedes, body="second correction")
     rows = store.load(tmp_path)
     by = {n.id: n for n in rows}
     assert [h.id for h in store.heads(rows)] == [c.id] == [b.id] == [a.id]
@@ -131,7 +132,6 @@ def test_append_body_keeps_the_prior_body_as_a_verbatim_prefix(tmp_path, old, wa
     a = store.add(tmp_path, kind="note", target={"type": "project", "name": None}, body=old)
     b = store.supersede(tmp_path, a.id, append_body="more")
     assert b.body == want
-    assert b.body.startswith(old or "")
 
 
 def test_append_body_extends_the_live_tip_not_the_named_row(tmp_path):
@@ -139,8 +139,8 @@ def test_append_body_extends_the_live_tip_not_the_named_row(tmp_path):
     NAMED row instead would drop every revision after it, silently -- the
     same shape as the tag merge that read the named row (api.retag)."""
     a = store.add(tmp_path, kind="note", target={"type": "project", "name": None}, body="v1")
-    store.supersede(tmp_path, a.id, body="v2")
-    c = store.supersede(tmp_path, a.id, append_body="more")
+    b = store.supersede(tmp_path, a.id, body="v2")
+    c = store.supersede(tmp_path, b.supersedes, append_body="more")    # v1's kept id
     assert c.body == "v2\n\nmore"
 
 
@@ -320,10 +320,12 @@ def test_supersede_to_an_undeclared_kind_names_the_kinds_table(tmp_path):
         store.supersede(tmp_path, b.id, kind="nope")
 
 
-def test_created_at_carries_the_local_utc_offset(tmp_path):
+def test_created_at_carries_the_local_utc_offset(tmp_path, monkeypatch, east_of_utc):
     """Naive local reads as a lie beside any UTC stamp written by other tooling.
     The offset is appended, not converted, so rows written before this change
-    still sort against rows written after it."""
+    still sort against rows written after it. At 20:00Z the local date, 9
+    hours east, is the next day: a stamp in local time no longer matches the id."""
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T20:00:00Z")
     n = store.add(tmp_path, kind="note", target={"type": "project", "name": None})
     stamp = datetime.fromisoformat(n.created_at)
     assert stamp.utcoffset() is not None, n.created_at
@@ -706,9 +708,10 @@ def test_canon_due_normalizes_what_it_accepts(given, want):
 
 
 def test_canon_due_pins_a_naive_datetime_to_the_writers_offset():
-    """A naive time means the author's local time; a reader elsewhere must not
-    reinterpret it, so it is stored with the offset of the machine that wrote it."""
-    assert datetime.fromisoformat(store.canon_due("2026-10-01T09:00")).tzinfo is not None
+    """A naive time is read in the writer's display zone, UTC unless TZ is
+    set, and stored with that offset, so a reader elsewhere never
+    reinterprets it. Only "some offset" passed a fixed one or the host's."""
+    assert store.canon_due("2026-10-01T09:00") == "2026-10-01T09:00:00+00:00"
 
 
 def test_canon_due_refuses_anything_else_and_names_the_format():
@@ -797,8 +800,8 @@ def test_rename_moves_targets_and_repoints_refs_one_case_per_shape(tmp_path):
     assert (head[onto_ref].target, head[onto_ref].refs) == (T("item", "new"), ()), \
         "a rename never makes a self-edge"
     assert head[mixed].refs == (T("file", "a.py"), T("item", "new"), T("commit", "abc"))
-    assert head[other_type].id == other_type, "a file:old ref moved on an item rename"
-    assert head[stray.id].id == stray.id, "an entry the rename does not touch was rewritten"
+    assert head[other_type].supersedes is None, "a file:old ref moved on an item rename"
+    assert head[stray.id].supersedes is None, "an entry the rename does not touch was rewritten"
     assert head[already].refs == (T("item", "new"),), "one object, one entry"
     assert len(notes) == 8 + 6, "each changed entry is superseded exactly once"
     assert {n.id for n in store.heads_for(tmp_path, "item", "new")} == \
@@ -892,6 +895,9 @@ def test_every_edit_keeps_the_version_it_replaces(tmp_path, case):
     assert b.id == a.id and b.supersedes not in (None, a.id)
     kept = next(n for n in store.load(tmp_path) if n.id == b.supersedes)
     assert (kept.body, kept.created_at, kept.author) == ("v1", a.created_at, "ann")
+    # the old line whole, all but its id: a status edit in the same second
+    # left body, time and author equal in a copy of the edit too
+    assert {**store.note_to_dict(kept), "id": a.id} == store.note_to_dict(a)
 
 
 # json.dumps(ensure_ascii=False) leaves these raw, and str.splitlines() splits
@@ -1443,9 +1449,10 @@ def test_a_read_windows_refuses_is_tried_again(tmp_path, monkeypatch):
     page build's read of arcs.jsonl raised Errno 13 under an agent's writes
     (2026-12-08). There the store's read is tried again as the replace is; a
     refusal that outlasts the waits is raised. Elsewhere it raises at once."""
+    assert store._READ_WAITS == (store._REPLACE_WAITS if os.name == "nt" else (None,))
     f = tmp_path / "x"
     f.write_text("text\n")
-    real, tries = Path.read_text, []
+    real, tries, slept = Path.read_text, [], []
 
     def refusing(n):
         def read_text(self, *a, **k):
@@ -1454,10 +1461,11 @@ def test_a_read_windows_refuses_is_tried_again(tmp_path, monkeypatch):
                 raise PermissionError(13, "in use")
             return real(self, *a, **k)
         return read_text
-    monkeypatch.setattr(store, "sleep", lambda s: None)
+    monkeypatch.setattr(store, "sleep", slept.append)
     monkeypatch.setattr(store, "_READ_WAITS", store._REPLACE_WAITS)        # as on Windows
     monkeypatch.setattr(Path, "read_text", refusing(2))
     assert (store._read_utf8(f), len(tries)) == ("text\n", 3)
+    assert slept == list(store._REPLACE_WAITS[:2])          # it waits between tries
     tries.clear()
     monkeypatch.setattr(Path, "read_text", refusing(99))
     with pytest.raises(PermissionError):

@@ -710,9 +710,11 @@ def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
                        key=lambda n: (S.written_at(n), n.id))
     u_cap = len(untouched) if full else UNTOUCHED_CAP
     shown_above |= {n.id for n in untouched}
-    heads = [n for label, k in kinds.items() if k.status and not k.parked
-             for n in open_outside_arcs(notes, label, active) if n.id not in shown_above]
-    heads = S.newest_first(heads)
+    picked = {n.id for label, k in kinds.items() if k.status and not k.parked
+              for n in open_outside_arcs(notes, label, active) if n.id not in shown_above}
+    # In file order, as newest_first takes it: gathered kind by kind, rows
+    # written in one second came out in the [kinds] table's order instead.
+    heads = S.newest_first([n for n in notes if n.id in picked])
 
     def digest(n, chars):
         return row_digest(by_id, n, chars, reader, active, _now)
@@ -925,10 +927,16 @@ def wrap_changes(loaded, by_id, w) -> list[dict]:
             out.append({"id": t, "what": "resolved", **_by("by", c), "at": c.created_at})
             continue
         fields = [f for f in _CHANGED if getattr(h, f) != getattr(then, f)]
+        # A move to a parked kind takes a box out of its arc and the open
+        # views, and the line read only `added to` (2026-12-16): it leads.
+        kind = ("parked as " if h.spec.parked and not then.spec.parked and now == "open"
+                else "kind changed to ") + h.kind if h.kind != then.kind else ""
         what = ("reopened" if was == "resolved" else
                 "added to" if h.body != then.body and h.body.startswith(then.body) else
                 "edited" if h.body != then.body or not fields else
-                f"{', '.join(fields)} changed")
+                "" if fields == ["kind"] and kind else
+                f"{', '.join(f for f in fields if not kind or f != 'kind')} changed")
+        what = ", ".join(filter(None, (kind, what)))
         out.append({"id": t, "what": what, **_by("by", h), "at": h.created_at})
     return out
 

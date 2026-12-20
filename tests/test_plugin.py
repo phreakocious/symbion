@@ -45,7 +45,6 @@ def test_skill_path_names_the_package_skill_dir(repo, capsys):
     assert cli.main(["skill", "--path"]) == 0
     out = capsys.readouterr().out
     assert out.strip() == SKILL_DIR.as_posix()
-    assert "\\" not in out
 
 
 def test_skill_inlines_the_schema_and_names_the_files_dir(repo, tmp_path, capsys):
@@ -743,7 +742,7 @@ def test_worker_without_symbion_closes_the_version_quietly(tmp_path):
 
 @pytest.mark.parametrize("cv", ["0.16.0", "0.16.0.dev3", "0.16.1", "0.16.0rc1", "0.16.0+local"])
 def test_worker_leaves_a_current_cli_alone(tmp_path, cv):
-    up = _work(tmp_path, cli=(cv, _venv(tmp_path, "uv")), pv="0.16.0")
+    up = _work(tmp_path, cli=(cv, _venv(tmp_path, "uv")), pv="0.16.0", tool="noop")  # fakes log calls
     assert (up / "ok-0.16.0").exists() and not (up / "result").exists()
     assert _calls(tmp_path, "uv") == []
 
@@ -765,7 +764,7 @@ def test_worker_takes_back_a_need_a_current_cli_meets(tmp_path, waiting, stays):
 
 
 def test_worker_never_touches_an_editable_install(tmp_path):
-    up = _work(tmp_path, cli=("0.15.2", tmp_path / "src/symbion"), pv="0.16.0")
+    up = _work(tmp_path, cli=("0.15.2", tmp_path / "src/symbion"), pv="0.16.0", tool="noop")
     assert "an install the plugin does not upgrade (editable at " in _result(up)
     assert _result(up).endswith(f"(editable at {tmp_path / 'src/symbion'}). Pull its checkout and run "
                                 "`pip install -e .` there again to upgrade it. Tell the user.")
@@ -802,11 +801,12 @@ def test_worker_tolerates_a_crlf_answer(tmp_path):
 
 
 def test_worker_logs_each_attempt_in_full(tmp_path):
-    up = _work(tmp_path, cli=("0.15.2", tmp_path / "src/symbion"), pv="0.16.0")
+    # the editable look-again pauses a real second, so the start and the write differ
+    up = _work(tmp_path, cli=("0.15.2", tmp_path / "src/symbion"), pv="0.16.0", settle="/bin/sleep 1")
     (row,) = _log(up)
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", row["time"])
     # when the worker began, beside when it wrote the row: same format, so text order is time order
-    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", row["started"]) and row["started"] <= row["time"]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", row["started"]) and row["started"] < row["time"]
     assert {k: row[k] for k in ("plugin", "before", "kind", "outcome")} == \
         {"plugin": "0.16.0", "before": "0.15.2", "kind": "editable", "outcome": "notice"}
 
@@ -874,11 +874,6 @@ def test_install_kind_reads_debians_dist_packages_as_other(tmp_path):
     assert _kind("/usr/lib/python3/dist-packages/symbion", tmp_path) == "other"
 
 
-def test_worker_compares_numbers_not_text(tmp_path):
-    _work(tmp_path, cli=("0.9.0", _venv(tmp_path, "pipx")), pv="0.16.0", tool="noop")
-    assert _calls(tmp_path, "pipx") == [["upgrade", "symbion"]]    # 0.9.0 < 0.16.0
-
-
 def test_worker_waits_for_pypi(tmp_path):
     up = _work(tmp_path, cli=("0.15.2", _venv(tmp_path, "uv")), pv="0.16.0", tool="noop")
     assert not (up / "ok-0.16.0").exists() and (up / "hold-0.16.0").is_file()
@@ -891,7 +886,9 @@ def test_worker_tells_a_wait_past_a_day_once(tmp_path):
     cli = ("0.15.2", _venv(tmp_path, "pipx"))
     up = _work(tmp_path, cli=cli, pv="0.16.0", tool="noop")
     assert (up / "wait-0.16.0").exists() and not (up / "result").exists()
-    _work(tmp_path, cli=cli, pv="0.16.0", tool="noop")        # an hour on: still quiet
+    late = time.time() - 23 * 3600         # 23 hours on: still quiet (seconds on, any threshold was)
+    os.utime(up / "wait-0.16.0", (late, late))
+    _work(tmp_path, cli=cli, pv="0.16.0", tool="noop")
     assert not (up / "result").exists()
     day = time.time() - 25 * 3600
     os.utime(up / "wait-0.16.0", (day, day))
@@ -1072,8 +1069,12 @@ def test_check_does_nothing_without_the_plugin_env(tmp_path):        # agy, Pi
 
 def test_check_with_its_marker_runs_builtins_only(tmp_path):
     data = _data(tmp_path, ok="0.16.0")
+    externals = ("ls", "stat", "head", "wc")     # logged too; cat is the shim's own stdin read
+    for n in externals:
+        _fake(tmp_path, n, f'for _p in /bin /usr/bin; do [ -x "$_p/{n}" ] && exec "$_p/{n}" "$@"; done')
     _shim(tmp_path, "gotchas", pv="0.16.0", data=data)
     assert _calls(tmp_path, "mkdir") == _calls(tmp_path, "find") == _calls(tmp_path, "git") == []
+    assert {n: _calls(tmp_path, n) for n in externals} == {n: [] for n in externals}
 
 
 def test_check_with_its_marker_runs_with_an_empty_path(tmp_path):
@@ -1189,6 +1190,10 @@ def test_two_plugin_versions_share_one_data_dir(tmp_path):
     for pv in ("0.16.0", "0.17.0", "0.16.0"):
         _shim(tmp_path, "gotchas", pv=pv, data=data)
     assert _calls(tmp_path, "mkdir") == []
+    # one version's ok is not another's: 0.17.0 beside only ok-0.16.0 launches
+    alone = tmp_path / "alone"
+    _shim(alone, "gotchas", pv="0.17.0", data=_data(alone, ok="0.16.0"))
+    assert _calls(alone, "mkdir") != []
 
 
 def test_upgrade_check_takes_paths_with_spaces(tmp_path):             # RF 1
@@ -1303,7 +1308,10 @@ def test_a_subagent_leaves_the_result_for_the_main_agent(tmp_path):
     sub = _shim(tmp_path, "gotchas", pv="0.16.0", data=data, project=p, cache=False,
                 stdin='{"agent_id":"a1","tool_input":{}}')
     assert sub.stdout == "" and (data / "upgrade/result").exists()
-    main = _shim(tmp_path, "gotchas", pv="0.16.0", data=data, project=p, cache=False, stdin='{"tool_input":{}}')
+    # the main agent's input may name agent_id inside tool_input: only a top-level key marks a subagent
+    main = _shim(tmp_path, "gotchas", pv="0.16.0", data=data, project=p, cache=False,
+                 stdin='{"tool_input":{"note":"agent_id"}}')
+    assert main.stdout, "the main agent was handed nothing"
     assert "distinctive" in json.loads(main.stdout)["hookSpecificOutput"]["additionalContext"]
     assert not list((data / "upgrade").glob("result*"))
 

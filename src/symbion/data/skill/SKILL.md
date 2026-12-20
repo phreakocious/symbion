@@ -49,8 +49,8 @@ A kind is a label on three bits, and the bits are all symbion knows:
   A supersede keeps the stamp: it corrects the record of that run, and a new
   run is a new entry.
 - **`status` + `verdict`**: a pre-registration. It reads `pending` until
-  `resolve --result` closes it, stamped at the commit it was judged at, or
-  with `--external` at the time. Its body and `--checked`, which `add`
+  `resolve --result` closes it, stamped at the commit it was judged at, or,
+  given `--external` at the add, at the time. Its body and `--checked`, which `add`
   requires, are fixed as registered: a supersede may only add below them.
 - No bits: a plain entry. `symbion context` with no target lists every plain
   entry; `supersede <id> --add-tag retired` takes one out of it, and out of the
@@ -134,7 +134,7 @@ still pending or unpushed.
 
 `list --grep PATTERN` finds entries, `show <id> <id>…` reads them in one call,
 and `context --target TYPE:NAME` gives every entry on one object. `list` prints
-one page and says on stderr how many entries it hides. `--overdue` and `--due-by
+one page and counts what it hides. `--overdue` and `--due-by
 DATE` compare due dates. With `--json`, `list -h` names the keys; a guessed key
 reads `null`.
 
@@ -185,8 +185,9 @@ of `context --target`, where prose does not. `priority` marks what the next
 session must act on.
 
 `--body` is markdown. In any flag, double quotes run each backtick span and
-expand each `$`, and an apostrophe ends single quotes. A body with any of them
-goes in `--body-file -` with a quoted heredoc (`<<'EOF'`) after the last flag.
+expand each `$`, and an apostrophe ends single quotes. Text with any of them goes
+in `--body-file -` (`--result-file -`, `--checked-file -`) with a quoted
+heredoc (`<<'EOF'`) after the last flag.
 
 ## Arcs
 

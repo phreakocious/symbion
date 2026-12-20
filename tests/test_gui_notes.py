@@ -32,7 +32,7 @@ async def test_renders_body_kind_and_tags(user: User, repo, tmp_path):
 
     await user.open("/t")
     await user.should_see("ran on a clean tree")   # markdown body
-    await user.should_see("check")                 # kind chip
+    assert part(user, "note-kind").text == "check"  # kind chip: "check" is also in "checked:"
     await user.should_see("412 passed")            # check result
     await user.should_see("#release")              # tag chip
     await user.should_see("ada")                   # author
@@ -724,14 +724,26 @@ async def test_resolve_button_only_on_open_stateful_kinds(user: User, repo, tmp_
     def page_d():
         render_note(ctx, decision, lambda: None, author="ada")
 
+    fixed = api.add(ctx, {"kind": "bug", "target": {"type": "project", "name": None},
+                          "body": "fixed"}, author="ada")
+    fixed = api.supersede(ctx, fixed.id, author="ada", status="resolved")
+
+    @ui.page("/r")
+    def page_r():
+        render_note(ctx, fixed, lambda: None, author="ada")
+
     await user.open("/a")
     assert parts(user, "note-resolve"), "an open bug resolves"
 
     await user.open("/d")
     assert not parts(user, "note-resolve"), "a decision carries no status"
 
+    await user.open("/r")
+    assert not parts(user, "note-resolve"), "a resolved bug is not open"
 
-async def test_add_form_writes_through_api_with_provenance(user: User, repo, tmp_path):
+
+async def test_add_form_writes_through_api_as_its_author(user: User, repo, tmp_path):
+    """A note carries no stamp: the check test beside it covers provenance."""
     ctx = api.resolve(str(tmp_path))
     from symbion.gui.notes import add_form
 
@@ -1002,6 +1014,12 @@ async def test_add_form_shows_the_verdict_fields_on_exactly_the_verdict_kinds(
     assert checked.visible
     sel.set_value("bug")
     assert not checked.visible
+    # the result as well: one tied to the status bit showed on a bug
+    sel.set_value("prediction")
+    result = user.find(marker="note-result").elements.pop()
+    assert result.visible
+    sel.set_value("bug")
+    assert not result.visible
 
 
 async def test_resolve_button_on_a_prediction_opens_the_dialog_instead_of_resolving(
@@ -1020,7 +1038,7 @@ async def test_resolve_button_on_a_prediction_opens_the_dialog_instead_of_resolv
     part(user, "note-resolve").click()
     assert store.read_status(store.heads(store.load(tmp_path))[0]) == "open"
     user.find(marker="edit-save").click()                     # empty result: refused
-    await user.should_see("result")
+    await _until(lambda: user.notify.contains("a result is required"))
     assert store.read_status(store.heads(store.load(tmp_path))[0]) == "open"
     user.find(marker="edit-result").elements.pop().set_value("HELD")
     user.find(marker="edit-save").click()
@@ -1517,7 +1535,7 @@ async def test_the_resolve_switch_on_a_pre_registration_needs_its_result(user: U
     head = await _append_in_dialog(user, ctx, n, "more",
                                    meanwhile=lambda: user.find(marker="edit-resolve").click())
     await user.should_see("a result is required to resolve this kind")
-    assert head.id == n.id and head.status == "open"
+    assert head.status == "open"            # an edit keeps the id: only the status says
     user.find(marker="edit-result").type("held")
     user.find(marker="edit-save").click()
     head = store.heads(store.load(ctx.store_dir))[0]
@@ -1829,13 +1847,16 @@ async def test_also_on_offers_the_newest_commits_with_their_subjects(user: User,
     refs = user.find(marker="note-refs").elements.pop()
     assert refs.options[f"commit:{head}"] == f"commit:{head[:7]}\nc0"
     assert "split('\\n')[0]" in refs._props[":option-label"]
+    # the menu's caption is the second line, the subject, not the ref again
+    assert "caption lines=\"1\">\n            {{ String(props.opt.label).split('\\n')[1] }}" in \
+        refs.slots["option"].template
     # a paragraph-long subject stretched the menu to the window's edge
     assert refs._props["popup-content-class"] == "sb-pick-menu"
 
 
 # ---- the card layout (2026-10-01): age, short id ----
 
-def test_a_rows_age_is_one_unit():
+def test_a_rows_age_is_one_unit(east_of_utc):
     """A row's stamp to the second, with its zone, was the widest thing on
     its line; the full stamp is the tooltip now."""
     from datetime import datetime, timedelta, timezone

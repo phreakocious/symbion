@@ -282,6 +282,16 @@ def test_a_palette_asks_each_other_serve_for_its_own_store(tmp_path):
         (row,) = palette(b_id[-10:])["entries by id"]["rows"]
         assert (row["store"], row["href"]) == \
             ("b", f"http://127.0.0.1:{serves[1][1]}/notes?id={b_id}")
+        # Stopped, b answers nothing, and a palette that read b's store itself
+        # still found its entry: these results alone matched that design too
+        # (test eval, 2026-12-18). Windows has no SIGSTOP.
+        if hasattr(signal, "SIGSTOP"):
+            serves[1][0].send_signal(signal.SIGSTOP)
+            try:
+                g = palette("release")
+            finally:
+                serves[1][0].send_signal(signal.SIGCONT)
+            assert (g["other stores"]["aside"], g["other stores"]["rows"]) == ("1 no answer", []), g
     finally:
         for p, _, _ in serves:
             _kill(p)

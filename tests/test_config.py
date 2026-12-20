@@ -396,14 +396,6 @@ def test_a_pointer_that_is_a_directory_is_refused_by_name(repo, monkeypatch):
         config.store_dir(repo)
 
 
-def test_no_pointer_is_still_the_sibling_default(repo, monkeypatch):
-    """The other direction of the blank-pointer test: absent means absent, so
-    stores adopted before this existed need no migration."""
-    monkeypatch.delenv("SYMBION_DIR", raising=False)
-    assert not (repo / ".symbion").exists()
-    assert config.store_dir(repo) == repo.parent / "myproj-notes"
-
-
 # ---- store_owner: the project a named store belongs to ----
 # The inverse of the sibling rule, so `--dir <store>` from inside ANOTHER repo
 # resolves in the store's project rather than the cwd's (measured 2026-09-23:

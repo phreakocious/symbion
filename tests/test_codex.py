@@ -26,7 +26,7 @@ def test_install_preview_apply_and_rerun(tmp_path, capsys, agent):
     assert cli.main(args) == 1
     assert not notes.exists()
     home = Path.home()
-    assert not (home / ".agents").exists()
+    assert not (home / ".agents").exists() and not (home / ".codex").exists()
     assert "run /hooks" not in capsys.readouterr().out
     assert cli.main([*args, "--yes"]) == 0
     # Its own line: at the end of the hook's line it went unread.
@@ -197,7 +197,8 @@ def test_codex_gotchas_before_read_and_patch(tmp_path, monkeypatch):
     assert cli.main(["--dir", str(notes), "summary", "--hook"]) == 0
     assert "trap for README.md" in call("Bash", {"command": "cat README.md"},
                                        transcript_path="subagent.jsonl")
-    patch = "*** Begin Patch\n*** Update File: README.md\n@@\n-a\n+src/other.py\n*** End Patch"
+    # the body names the file after a blank, where a scan of the whole patch would find it
+    patch = "*** Begin Patch\n*** Update File: README.md\n@@\n-a\n+see src/other.py\n*** End Patch"
     said = call("apply_patch", {"command": patch})
     assert "trap for README.md" in said and "trap for src/other.py" not in said
     assert call("apply_patch", {"command": patch}) == ""

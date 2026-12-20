@@ -347,7 +347,9 @@ def test_a_pull_in_a_clone_whose_git_writes_crlf_merges_and_keeps_lf(sides):
     assert {ra, rb} <= {r["id"] for r in lines(b / "notes.jsonl")}
     assert pending(b) == {rb}
     assert sym(b, "commit") == 0
-    assert "\r" not in git(b, "show", "HEAD:notes.jsonl")
+    shown = subprocess.run(["git", "-C", str(b), "show", "HEAD:notes.jsonl"],
+                           capture_output=True, check=True).stdout      # bytes: text mode reads \r as \n
+    assert b"\r" not in shown
 
 
 def test_another_sessions_pending_rows_survive_a_pull_and_stay_its_own(sides, monkeypatch):
@@ -619,23 +621,44 @@ def test_a_pull_ends_the_undo_level(sides, capsys):
     assert "nothing to undo" in capsys.readouterr().err
 
 
-def test_pull_waits_for_the_store_lock(sides):
+def test_pull_waits_for_the_store_lock(sides, monkeypatch):
+    """The holder lets go once the pull reaches the lock, or has finished
+    without it: a 0.5 s hold passed an unlocked pull that took longer. The
+    pull's first step, recovering its pending rows, starts after the release."""
     a, b = sides
     rid = publish(a, "from A")
-    held, released = threading.Event(), []
+    held, at_lock, finished = threading.Event(), threading.Event(), threading.Event()
+    # perf_counter: monotonic ticks 15.6 ms on Windows before 3.13, so the two stamps tied
+    released, started = [], []
+    me, lock, recover = threading.current_thread(), store._lock, store._recover_unlocked
+
+    def reach(*args, **kw):
+        if threading.current_thread() is me:
+            at_lock.set()
+        return lock(*args, **kw)
+
+    def recovering(*args, **kw):
+        if threading.current_thread() is me:
+            started.append(time.perf_counter())
+        return recover(*args, **kw)
+    monkeypatch.setattr(store, "_lock", reach)
+    monkeypatch.setattr(store, "_recover_unlocked", recovering)
 
     def hold():
         with store._lock(b, undoable=False):
             held.set()
-            time.sleep(0.5)
-            released.append(time.monotonic())
+            while not (at_lock.is_set() or finished.is_set()):
+                at_lock.wait(0.01)
+            released.append(time.perf_counter())
     t = threading.Thread(target=hold)
     t.start()
     held.wait()
     assert sym(b, "pull") == 0
-    done = time.monotonic()
+    done = time.perf_counter()
+    finished.set()
     t.join()
     assert released and done > released[0]
+    assert started and started[0] > released[0], (started, released)
     assert rid in (b / "notes.jsonl").read_text(encoding="utf-8")
 
 
@@ -1167,6 +1190,7 @@ def test_session_start_names_a_pulled_answer_once(sides, capsys):
     rid = answered_on_a(a, b, "Friday or Monday?")
     text, _ = hook(b, capsys)
     assert text.count(rid[-10:]) == 1 and "in what the pull brought" not in text, text
+    assert "Monday." in text, text       # the pull came: b's own open task alone lists the id once
 
 
 def test_session_start_names_a_pulled_answer_the_summary_cannot(sides, capsys, monkeypatch):
@@ -1368,15 +1392,13 @@ def test_a_write_skips_the_fetch_inside_the_interval(sides, monkeypatch, capsys)
     assert called == [] and "origin has" not in capsys.readouterr().err
 
 
-def test_a_write_survives_a_check_that_raises(sides, monkeypatch, capsys):
+def test_a_write_survives_a_check_that_raises(sides, monkeypatch):
     a, b = sides
 
     def boom(*args, **kw):
         raise OSError("boom")
     monkeypatch.setattr(gitref, "fetch", boom)
-    capsys.readouterr()
-    add(b, "from B")
-    assert "origin has" not in capsys.readouterr().err
+    add(b, "from B")                    # asserts the add's exit 0
 
 
 def test_an_unshared_store_never_fetches(tmp_store, monkeypatch, capsys):

@@ -104,20 +104,38 @@ def test_root_follows_parents_and_stops_at_a_loop_or_a_stranger():
     s.note_parent("a", "b")
     s.note_parent("b", "a")
     assert s.root("a") in ("a", "b")
+    # a loop that does not pass through the start: a hang, unless each step is remembered
+    s.note_parent("x", "a")
+    got = []
+    t = threading.Thread(target=lambda: got.append(s.root("x")), daemon=True)
+    t.start()
+    t.join(5)
+    assert got and got[0] in ("a", "b"), "root('x') never returned"
 
 
 def test_a_due_mark_is_taken_once_across_threads():
-    """The gateway runs every session's hooks in one process, on its threads."""
+    """The gateway runs every session's hooks in one process, on its threads.
+    Unguarded, two takes meet between the check and the discard: left to
+    the scheduler, sixteen threads never did in 3000 tries."""
     s = hp.Sessions()
     assert s.take_due("s") is False
+    meet = threading.Barrier(2)
+
+    class Racy(set):
+        def __contains__(self, sid):
+            found = set.__contains__(self, sid)
+            if not s._lock.locked():            # no lock held: both have checked before either discards
+                meet.wait(10)
+            return found
+    s._due = Racy()
     s.mark_due("s")
     got = []
-    threads = [threading.Thread(target=lambda: got.append(s.take_due("s"))) for _ in range(16)]
+    threads = [threading.Thread(target=lambda: got.append(s.take_due("s"))) for _ in range(2)]
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
-    assert sorted(got) == [False] * 15 + [True]
+        t.join(20)
+    assert sorted(got) == [False, True]
 
 
 # --- register(ctx) and the hooks, end to end ---------------------------------
@@ -154,15 +172,16 @@ def _plugin(cwd=""):
     return ctx
 
 
-def test_the_manifest_declares_what_register_registers():
+def test_the_manifest_declares_what_register_registers(monkeypatch):
     """`hermes plugins validate` fails a catalog entry whose declared hooks
     differ from the registered ones."""
+    monkeypatch.setattr(hp, "cli_skill", lambda: None)     # no symbion from the launch PATH
     ctx = _plugin()
     text = (REPO / "plugin/plugin.yaml").read_text(encoding="utf-8")
     block = re.search(r"^provides_hooks:\n((?:  - \w+\n)+)", text, re.M)[1]
     assert re.findall(r"- (\w+)", block) == sorted(ctx.hooks) == sorted(
         ["pre_llm_call", "transform_tool_result", "on_session_open", "post_compaction"])
-    assert {"setup", "wrap"} <= set(ctx.skills)
+    assert set(ctx.skills) == {"setup", "wrap"}
     assert [names for names, _ in ctx.env] == [["SYMBION_HERMES_SESSION"]]
     assert re.search(r'^requires_hermes: ">=\d+\.\d+\.\d+"$', text, re.M)
 
@@ -261,6 +280,7 @@ def test_a_hung_symbion_costs_one_turn(tmp_path, monkeypatch):
     hung.write_text(f"echo x >> '{log}'\nsh -c \"sleep 1; echo late >> '{log}'\"\n")
     monkeypatch.setattr(hp, "START", hung)
     monkeypatch.setattr(hp, "START_TIMEOUT", 0.5)
+    monkeypatch.setattr(hp, "cli_skill", lambda: None)
     ctx = _plugin(str(tmp_path))
     t = time.monotonic()
     assert _turn(ctx, first=True) is None
@@ -280,6 +300,10 @@ def test_no_cwd_runs_nothing_and_a_non_string_result_is_left_alone(monkeypatch):
     monkeypatch.setattr(hp, "run", lambda *a, **k: calls.append(a) or "")
     ctx = _plugin("")
     assert _turn(ctx, first=True) is None
+    assert ctx.hooks["transform_tool_result"](tool_name="read_file", args={"path": "a"},
+                                              result={"x": 1}, session_id=SID) is None
+    assert calls == []
+    ctx = _plugin("/p")            # with a cwd: the result's type alone leaves it alone
     assert ctx.hooks["transform_tool_result"](tool_name="read_file", args={"path": "a"},
                                               result={"x": 1}, session_id=SID) is None
     assert calls == []

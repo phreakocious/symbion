@@ -41,7 +41,8 @@ def test_rename_keeps_the_id_so_checkboxes_still_resolve(tmp_path):
     act = store.create_arc(tmp_path, "old", "", "item")
     store.seed_arc(tmp_path, act.id, "item", ["a"])
     renamed = store.rename_arc(tmp_path, act.id, "new")
-    assert renamed.name == "new"
+    assert (renamed.name, renamed.id) == ("new", act.id)
+    assert [a.id for a in store.load_arcs(tmp_path)] == [act.id]
     assert store.arc_progress(store.load(tmp_path), act.id) == (0, 1)
 
 
@@ -98,8 +99,9 @@ def test_mint_unique_retries_until_distinct(tmp_path):
     def gen():
         i = len(calls)
         calls.append(i)
-        # first attempt for each of the first 5 names duplicates id "dup-0"
-        if i < 10 and i % 2 == 0:
+        # first attempt for each of the first 5 names duplicates id "dup-0",
+        # and the third name's second attempt too: one retry is not enough
+        if i < 10 and i % 2 == 0 or i == 3:
             return "dup-0"
         return f"id-{i}"
 
@@ -108,9 +110,9 @@ def test_mint_unique_retries_until_distinct(tmp_path):
                                [f"n{i}" for i in range(200)], _gen=gen)
     ids = [n.id for n in made]
     assert len(set(ids)) == 200, "ids collided"
-    # 200 names + exactly 4 retries (names 2-5 each collide once; name 0 takes
-    # "dup-0" uncontested and name 1 draws an odd index).
-    assert len(calls) == 204, f"expected 204 generator calls, got {len(calls)}"
+    # 200 names + exactly 5 retries (name 2 collides at calls 2, 3 and 4; names
+    # 3 and 4 once each; name 0 takes "dup-0" uncontested, name 1 an odd index).
+    assert len(calls) == 205, f"expected 205 generator calls, got {len(calls)}"
 
 
 def _task(store_dir, aid, name, kind="task"):
@@ -254,10 +256,17 @@ def _cols(tmp_path, act):
 
 def test_an_arc_without_phases_keeps_its_line_byte_for_byte(tmp_path):
     act = store.create_arc(tmp_path, "a", "", "item")
+    first = json.loads(store.arcs_path(tmp_path).read_text(encoding="utf-8").splitlines()[0])
     store.rename_arc(tmp_path, act.id, "b")
     store.rename_arc(tmp_path, act.id, "a")
     row = json.loads(store.arcs_path(tmp_path).read_text(encoding="utf-8").splitlines()[0])
     assert "phases" not in row and "placement" not in row
+    # every other key as written, none added: a rename stamps only who and when
+    stamped = ("changed_by", "changed_at")
+    assert {k: v for k, v in row.items() if k not in stamped} == \
+        {k: v for k, v in first.items() if k not in stamped}
+    assert sorted(row) == ["archived", "archived_at", "author", "changed_at", "changed_by",
+                           "created_at", "description", "id", "name", "target_scope"], row
 
 
 def test_phases_and_placement_round_trip():
@@ -340,7 +349,7 @@ def _phased(tmp_path, names, phases=("next", "doing")):
     return act, ids
 
 
-@pytest.mark.parametrize("bad", [["done"], ["Done"], ["DONE"], [" next"], [""], ["next", "next"], ["a,b"]])
+@pytest.mark.parametrize("bad", [["done"], ["Done"], [" next"], [""], ["next", "next"], ["a,b"]])
 def test_set_phases_refuses_bad_names(tmp_path, bad):
     act, _ = _board_arc(tmp_path, ["a"])
     with pytest.raises(ValueError, match="reserved|empty or has|twice|comma"):

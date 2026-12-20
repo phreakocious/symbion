@@ -251,6 +251,21 @@ def due_state(due: str, now: datetime | None = None) -> tuple[bool, int, timedel
     return now >= dt, (dt.date() - now.date()).days, dt - now
 
 
+def due_deadline(due: str) -> datetime | None:
+    """The instant `due` falls past due, as `due_state` reads it: a date at
+    the end of its day in the display zone, a datetime at itself. None for a
+    value the writer would refuse."""
+    try:
+        return typed(datetime.combine(date.fromisoformat(due) + timedelta(days=1), time.min))
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(due)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.astimezone()
+
+
 def is_overdue(note, now: datetime | None = None) -> bool:
     """Open and past due. False for an unreadable due, which no write mints."""
     state = due_state(note.due, now) if note.due else None
@@ -2040,7 +2055,10 @@ def query(notes, *, id=None, target_type=None, target_name=None, kind=None,
         out = [n for n in out if is_overdue(n)]
     if since is not None:
         out = [n for n in out if written_at(n) >= since]
-    if due_by is not None:          # a date: due on or before it, past due included
+    if isinstance(due_by, datetime):    # an instant: past due by then, past due included
+        out = [n for n in out if n.due and (at := due_deadline(n.due)) is not None
+               and at <= due_by]
+    elif due_by is not None:          # a date: due on or before it, past due included
         now = now_shown()
         left = (due_by - now.date()).days
         out = [n for n in out if (s := due_state(n.due, now) if n.due else None)

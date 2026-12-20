@@ -9,7 +9,7 @@ from nicegui.testing import User          # noqa: E402
 
 from symbion import api, store            # noqa: E402
 from symbion.gui.arcs import checklist   # noqa: E402
-from _cards import cards, not_see, part, parts, see   # noqa: E402
+from _cards import _until, cards, not_see, part, parts, see   # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("tmp_store")
 
@@ -121,13 +121,15 @@ async def test_a_ticked_rows_id_tip_holds_its_age_stamp(user: User, seeded):
 def test_a_tick_is_authored_by_the_human_not_claude(seeded, monkeypatch):
     """The tick goes through api.supersede with the GUI author. A supersede
     inherits target and provenance but NEVER the author -- a correction is
-    authored by whoever made it."""
+    authored by whoever made it. The ticker is not the seeder, so an
+    inherited author would read as the seeder's."""
     ctx, act = seeded
     item = store.arc_items(store.load(ctx.store_dir), act.id)[0]
+    assert item.author != "human"
 
-    out = api.supersede(ctx, item.id, author="ada", status="resolved")
+    out = api.supersede(ctx, item.id, author="human", status="resolved")
 
-    assert out.author == "ada"
+    assert out.author == "human"
     assert out.target == item.target
 
 
@@ -220,6 +222,9 @@ def test_seedable_needs_a_declared_eligible_task(repo, tmp_path):
     assert seedable(api.resolve(str(tmp_path))) is False
     (tmp_path / "symbion.toml").write_text('[kinds]\ntask = { status = true, verdict = true }\n')
     assert seedable(api.resolve(str(tmp_path))) is False
+    for task in ("{}", "{ status = true, parked = true }"):     # no box, or a parked one
+        (tmp_path / "symbion.toml").write_text(f"[kinds]\ntask = {task}\n")
+        assert seedable(api.resolve(str(tmp_path))) is False, task
 
 
 from _resolvers import reading_store, calls   # noqa: E402
@@ -397,9 +402,11 @@ async def test_the_phases_editor_sets_phases_and_shows_a_refusal(user: User, see
     assert store.load_arcs(ctx.store_dir)[0].phases == ("todo", "next step", "doing")
 
 
-async def test_a_read_only_serve_offers_no_move(user: User, seeded, monkeypatch):
+@pytest.mark.parametrize("phased", [True, False])   # the order chip is drawn only without phases
+async def test_a_read_only_serve_offers_no_move(user: User, seeded, monkeypatch, phased):
     ctx, act = seeded
-    api.set_phases(ctx, act.id, ["todo", "doing"], author="user")
+    if phased:
+        api.set_phases(ctx, act.id, ["todo", "doing"], author="user")
     monkeypatch.setenv("SYMBION_READ_ONLY", "1")
 
     @ui.page("/t")
@@ -832,8 +839,11 @@ async def test_a_verdict_box_dropped_on_done_opens_the_dialog(user: User, repo, 
                       "arc_id": act.id}, author="ada")
     build_page(ctx, author="ada")
     await _board(user, act)
+    drawn = _card(user, p.id).id
     _page(user, "sbMove", {"id": p.id, "phase": "done", "before": None})
     await user.should_see(marker="edit-result")
+    # the drop redraws the board, the card back in its column: the fixture never moves it
+    await _until(lambda: _card(user, p.id).id != drawn)
     assert store.arc_progress(store.load(tmp_path), act.id) == (0, 1)
     assert _columns(user)["open"] == [p.id]
     user.find(marker="edit-result").elements.pop().set_value("FIRED")
@@ -905,6 +915,9 @@ async def test_the_board_names_parked_entries(user: User, phased):
     await user.should_not_see(marker="board-parked")
     api.add(ctx, {"kind": "idea", "target": {"type": "item", "name": "one"},
                   "body": "a side thought", "arc_id": act.id}, author="ada")
+    other = api.create_arc(ctx, "other", "", "item", author="ada")     # another arc's: not counted
+    api.add(ctx, {"kind": "idea", "target": {"type": "item", "name": "two"},
+                  "body": "elsewhere", "arc_id": other.id}, author="ada")
     await _board(user, act, click=False)
     (link,) = user.find(marker="board-parked").elements
     assert (link.text, link.props["href"]) == ("1 parked", f"/notes?arc={act.id}&kind=idea")

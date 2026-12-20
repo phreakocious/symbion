@@ -313,13 +313,18 @@ def test_retag_on_a_cyclic_chain_raises_valueerror_instead_of_hanging(repo, tmp_
 
 
 def test_chain_tip_returns_the_tip_not_the_named_row(repo, tmp_path):
+    """An edit's head keeps the row's id, so naming it walks nothing: name
+    the first version's kept id, two edits back."""
     target = {"type": "project", "name": None}
     first = store.add(tmp_path, kind="note", target=target, body="b")
-    tip = store.supersede(tmp_path, first.id, author="t", body="c")
+    store.supersede(tmp_path, first.id, author="t", body="c")
+    tip = store.supersede(tmp_path, first.id, author="t", body="d")
+    rows = store.load(tmp_path)
+    oldest = {n.id: n for n in rows}[tip.supersedes].supersedes
 
-    out = store.chain_tip(store.load(tmp_path), first.id)
+    out = store.chain_tip(rows, oldest)
 
-    assert out.id == tip.id
+    assert (out.id, out.body) == (tip.id, "d")
 
 
 def test_list_reads_heads_through_one_map_and_a_cycle_elsewhere_breaks_nothing(
@@ -478,9 +483,9 @@ def test_add_applies_canonicalization_and_provenance(repo, tmp_path):
 
 def test_add_many_is_atomic_on_a_bad_row(repo, tmp_path):
     ctx = api.resolve(str(tmp_path))
-    good = {"kind": "note", "target": {"type": "project", "name": None}}
-    bad = {"kind": "nonsense", "target": {"type": "project", "name": None}}
-    with pytest.raises(ValueError):
+    good = {"kind": "note", "target": {"type": "project", "name": None}, "body": "g"}
+    bad = {"kind": "nonsense", "target": {"type": "project", "name": None}, "body": "b"}
+    with pytest.raises(ValueError, match="unknown kind"):
         api.add_many(ctx, [good, bad], author="t")
     assert store.load(tmp_path) == []   # load() returns [] for an absent store too
 
@@ -502,7 +507,7 @@ def test_add_fields_demands_an_author_per_row(repo, tmp_path):
     assert made[0].author == "ada"
 
 
-def test_arc_passthroughs_round_trip(repo, tmp_path):
+def test_arc_passthroughs_round_trip(repo, tmp_path, east_of_utc):
     ctx = api.resolve(str(tmp_path))
     act = api.create_arc(ctx, "camp", "d", "project", author="ada")
     assert act.author == "ada"

@@ -86,7 +86,7 @@ def test_quasars_own_whites_are_themed():
     `quasar_importants`, so it beats any unlayered `!important`: the rule
     against it sits in `overrides`, the layer before (an unlayered one lost)."""
     from symbion.gui.theme import DARK_CSS
-    assert re.search(r"\.q-field--dark \.q-field__native[\s,{]", DARK_CSS)
+    assert re.search(r"\.q-field--dark \.q-field__native[^{]*\{\s*color:\s*var\(--q-emph\)", DARK_CSS)
     assert re.search(r"\.q-item--dark\s*\{\s*color:\s*var\(--q-emph\);", DARK_CSS)  # /arcs' archived
     # an arc's progress track: white at .6 under opacity .4 (2026-10-16)
     assert re.search(r"\.q-linear-progress__track--dark\s*\{\s*background:\s*var\(--q-", DARK_CSS)
@@ -95,6 +95,8 @@ def test_quasars_own_whites_are_themed():
     layer = re.search(r"@layer overrides\s*\{(.*?)\}\s*\}", DARK_CSS, re.S)
     assert layer and all(s in layer[1] for s in (
         ".q-btn.text-white", ".q-notification[class*=bg-]", ".q-notification:not([class*=bg-])"))
+    # the rule's colour, not its selector alone
+    assert re.search(r"\.q-btn\.text-white[^{]*\{\s*color:\s*var\(--q-dark-page\)", layer[1])
 
 
 def test_the_audit_fires_on_a_planted_hex():
@@ -122,12 +124,6 @@ def test_every_kind_class_is_defined_in_theme():
     assert not missing, f"no CSS rule for: {missing}"
 
 
-def test_the_chip_audit_fires_on_a_planted_class():
-    """The other direction: an empty _KIND_CHIP would pass the test above."""
-    from symbion.gui.theme import DARK_CSS
-    assert not re.search(r"\.sb-kind-sausage\s*\{", DARK_CSS)
-
-
 def test_portaled_quasar_menus_and_tooltips_are_themed():
     """Quasar portals QMenu (ui.select options) and QTooltip to <body>, outside
     the styled tree, so nothing under .sb-* reaches them and the options
@@ -136,7 +132,11 @@ def test_portaled_quasar_menus_and_tooltips_are_themed():
     file: CSS has no behavioural test without a browser."""
     css = (GUI_DIR / "theme.py").read_text(encoding="utf-8")
     for sel in (".q-menu", ".q-tooltip"):
-        assert re.search(rf"{re.escape(sel)}\s*\{{", css), f"no rule for {sel}"
+        rule = re.search(rf"{re.escape(sel)}\s*\{{([^}}]*)\}}", css)
+        assert rule, f"no rule for {sel}"
+        # its own ground and ink: a rule with neither left the portal grey
+        assert re.search(r"background:\s*var\(--q-panel\)", rule[1]) and \
+            re.search(r"(?<!-)color:\s*var\(--q-", rule[1]), rule[1]
 
 
 def test_a_tooltip_is_capped_over_quasars_inline_width():

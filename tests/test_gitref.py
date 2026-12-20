@@ -57,7 +57,9 @@ def test_a_commit_shows_as_author_date_parents_message_and_diff(repo, monkeypatc
     assert gitref.commit_show(cfg, _run(repo, "rev-parse", "HEAD"), patch=False)[4] == ""
     assert gitref.commit_show(cfg, "deadbeef") is None
     calls = []
-    monkeypatch.setattr(gitref, "_git", lambda *a, **k: calls.append(a))
+    # a failed answer, not None: with None, a call crashed before the assert below
+    monkeypatch.setattr(gitref, "_git", lambda *a, **k: calls.append(a)
+                        or subprocess.CompletedProcess(a, 1, "", ""))
     assert gitref.commit_show(cfg, "--output=x") is None
     assert gitref.forge_links(cfg, "--output=x") == {}
     assert calls == []
@@ -123,6 +125,38 @@ def test_dirty_check_at_head_is_never_current(repo):
     assert state == "unverifiable"
 
 
+def test_an_untracked_instruction_file_alone_leaves_the_stamp_clean(repo):
+    """An untracked CLAUDE.md, CLAUDE.local.md, AGENTS.md or GEMINI.md, which an
+    agent harness loads and no verdict reads, made each check in its repo
+    `unverifiable (dirty tree)` for good (2026-12-15). Alone, in any dir,
+    they leave the stamp clean. A tracked one edited, an untracked dir, or
+    any other path beside them still dirties it, and lists them too."""
+    cfg = Config(project_root=repo)
+    (repo / "sub").mkdir()
+    (repo / "sub" / "x").write_text("x")
+    _run(repo, "add", "sub/x")
+    _run(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "sub")
+    for name in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "sub/GEMINI.md"):
+        (repo / name).write_text("rules")
+    prov = gitref.provenance_stamp(cfg, K.DEFAULT_KINDS["check"])
+    assert prov["dirty"] is False and "dirty_paths" not in prov, prov
+    assert gitref.check_state(cfg, prov)[0] == "current"
+    (repo / "other").write_text("y")
+    prov = gitref.provenance_stamp(cfg, K.DEFAULT_KINDS["check"])
+    assert prov["dirty"] is True and set(prov["dirty_paths"]) == {
+        "AGENTS.md", "CLAUDE.local.md", "CLAUDE.md", "other", "sub/GEMINI.md"}, prov
+    (repo / "other").unlink()
+    (repo / "new").mkdir()
+    (repo / "new" / "CLAUDE.md").write_text("rules")      # status shows `new/`, a dir
+    assert gitref.provenance_stamp(cfg, K.DEFAULT_KINDS["check"])["dirty"] is True
+    (repo / "new" / "CLAUDE.md").unlink()
+    _run(repo, "add", "CLAUDE.md")
+    _run(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "rules")
+    (repo / "CLAUDE.md").write_text("rules, edited")
+    prov = gitref.provenance_stamp(cfg, K.DEFAULT_KINDS["check"])
+    assert prov["dirty"] is True and "CLAUDE.md" in prov["dirty_paths"], prov
+
+
 def test_no_stamp_reads_unstamped_and_a_stamp_without_a_commit_unverifiable(repo):
     """A row from a store that predates stamping has no provenance: nothing
     about it is suspect, it is only unplaced against the tree. A stamp that
@@ -144,6 +178,16 @@ def test_a_stamp_is_a_commit_id_never_a_ref(repo):
         assert gitref.check_state(cfg, {"sha": ref, "dirty": False}) == ("unverifiable", None)
     head = _run(repo, "rev-parse", "HEAD")
     assert gitref.check_state(cfg, {"sha": head[:12], "dirty": False}) == ("current", 0)
+
+
+def test_an_uppercase_stamp_reads_as_its_commit(repo):
+    """git takes a commit id in either case. A second, lowercase-only hex
+    pattern once shadowed the first, and an uppercase stamp read
+    unverifiable and its commit page empty."""
+    cfg = Config(project_root=repo)
+    head = _run(repo, "rev-parse", "HEAD").upper()
+    assert gitref.check_state(cfg, {"sha": head, "dirty": False}) == ("current", 0)
+    assert gitref.commit_show(cfg, head, patch=False) is not None
 
 
 def test_staleness_distance_is_exactly_one_after_one_commit(repo):
@@ -262,8 +306,12 @@ def test_an_amend_that_changes_a_file_reads_rewritten_tree_differs(repo):
 
 
 def test_a_reworded_commit_stays_dangling(repo):
-    """The subject is half the key: a reword leaves nothing to match."""
+    """The subject is half the key: a reword leaves nothing to match. The
+    commit has an author date of its own: the fixture's two share a second,
+    and a date-only key found two and read dangling for the wrong reason."""
     cfg = Config(project_root=repo)
+    (repo / "f0").write_text("z")
+    _commit_at(repo, "c2", "1700000000 +0000")
     prov = {"sha": _run(repo, "rev-parse", "HEAD"), "dirty": False}
     _run(repo, "commit", "-q", "--amend", "-m", "other")
     assert gitref.check_state(cfg, prov) == ("dangling", None)
@@ -903,10 +951,14 @@ def test_provenance_is_stamped_only_for_verdict_kinds(repo):
 def test_a_head_stamp_carries_its_commits_author_date_subject_and_tree(repo):
     """A rewrite keeps a commit's author date and subject, and they find its
     successor. Read from git, they are gone once git prunes the old commit,
-    so the stamp keeps them, and the tree for the same-tree test."""
+    so the stamp keeps them, and the tree for the same-tree test. HEAD's
+    author date differs from its committer date, as after a rebase."""
+    (repo / "f0").write_text("z")
+    _env_git(repo, {"GIT_AUTHOR_DATE": "1700000000 +0000"}, "commit", "-qam", "c2")
     p = gitref.provenance_stamp(Config(project_root=repo), K.DEFAULT_KINDS["check"])
-    assert p["author_date"] == _run(repo, "show", "-s", "--format=%ad", "--date=raw", "HEAD")
-    assert p["subject"] == "c1"
+    assert p["author_date"] == "1700000000 +0000" \
+        == _run(repo, "show", "-s", "--format=%ad", "--date=raw", "HEAD")
+    assert p["subject"] == "c2"
     assert p["tree"] == _run(repo, "rev-parse", "HEAD^{tree}")
 
 
@@ -1058,10 +1110,15 @@ def test_a_list_that_grows_with_the_store_stays_off_the_command_line(repo, monke
 
 
 def test_recent_lists_the_newest_commits_on_head_newest_first(repo):
+    """The fixture's two commits share a second, so a sort either way kept
+    git's order: the third is a minute on."""
     cfg = Config(project_root=repo)
     head, parent = _run(repo, "rev-parse", "HEAD"), _run(repo, "rev-parse", "HEAD~1")
-    assert gitref.recent(cfg, 1) == {head: "c1"}
-    assert list(gitref.recent(cfg, 30).items()) == [(head, "c1"), (parent, "c0")]
+    (repo / "f0").write_text("y")
+    _commit_at(repo, "c2", _later(repo)["GIT_COMMITTER_DATE"])
+    tip = _run(repo, "rev-parse", "HEAD")
+    assert gitref.recent(cfg, 1) == {tip: "c2"}
+    assert list(gitref.recent(cfg, 30).items()) == [(tip, "c2"), (head, "c1"), (parent, "c0")]
 
 
 def test_recent_is_empty_where_git_has_no_commits(tmp_path):
@@ -1076,6 +1133,7 @@ def test_uncommitted_counts_appended_rows_exactly(tmp_path):
     one changed path."""
     from symbion import store
     store.ensure_store(tmp_path)
+    store.add(tmp_path, kind="note", target={"type": "project", "name": None}, body="committed")
     subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t",
                     "-c", "user.email=t@t", "commit", "-q", "-m", "base"], check=True)
@@ -1085,9 +1143,11 @@ def test_uncommitted_counts_appended_rows_exactly(tmp_path):
 
 
 def test_uncommitted_is_zero_on_a_clean_store(tmp_path):
-    """The direction that catches a probe stuck saying 'dirty'."""
+    """The direction that catches a probe stuck saying 'dirty', or reading
+    every row as pending: a committed row is there."""
     from symbion import store
     store.ensure_store(tmp_path)
+    store.add(tmp_path, kind="note", target={"type": "project", "name": None}, body="committed")
     subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t",
                     "-c", "user.email=t@t", "commit", "-q", "-m", "base"], check=True)

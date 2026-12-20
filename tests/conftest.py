@@ -2,6 +2,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,22 @@ def _isolated_cwd(_neutral_repo, monkeypatch):
     # `init --dir X --yes` writes a .symbion here, and every later init on the
     # worker then named X's path: a Codex test's path failed a Pi test (2026-11-03).
     (_neutral_repo / ".symbion").unlink(missing_ok=True)
+
+
+@pytest.fixture
+def east_of_utc(monkeypatch):
+    """The process's zone pinned 9 hours east of UTC, no DST. A stamp with no
+    offset reads as local time, and on a UTC host (CI) local and UTC agree,
+    so a test of that reading could not fail there. TZ set also makes
+    symbion print local time. Windows has no tzset: the host's zone stays."""
+    if not hasattr(time, "tzset"):
+        yield
+        return
+    monkeypatch.setenv("TZ", "JST-9")
+    time.tzset()
+    yield
+    os.environ.pop("TZ", None)
+    time.tzset()
 
 
 @pytest.fixture

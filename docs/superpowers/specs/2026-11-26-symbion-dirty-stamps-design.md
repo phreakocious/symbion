@@ -30,7 +30,11 @@ gone: that tree was committed, and it exists.
 1. **Stamp the working tree at a dirty write.** When `_dirty_paths` finds a path,
    `provenance_stamp` adds `dirty_tree`: the tree id the working tree would commit
    as after `git add -A`. Untracked files count and ignored files do not, as in
-   `git status`. It is computed in a copy of the index with a throwaway object
+   `git status`. (2026-12-20: an untracked `CLAUDE.md`, `CLAUDE.local.md`,
+   `AGENTS.md` or `GEMINI.md` alone, in a directory with a tracked file, leaves the
+   stamp clean; an agent harness loads
+   it and no verdict reads it. Beside any other path it counts, and the tree holds
+   it.) It is computed in a copy of the index with a throwaway object
    directory, which reads the repo's own objects as an alternate
    (`GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`),
    so nothing under the repo's `.git` changes. The index and the objects are

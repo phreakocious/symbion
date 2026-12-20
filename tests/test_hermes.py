@@ -50,6 +50,8 @@ def test_init_names_the_hermes_plugin_until_it_is_installed(tmp_path, capsys):
     args = ["--dir", str(tmp_path / "notes"), "init", "--agent", "hermes", "--yes"]
     assert cli.HERMES_PLUGIN_INSTALL == "hermes plugins install phreakocious/symbion#plugin --enable"
     manifest = Path.home() / ".hermes/plugins/symbion/plugin.yaml"
+    assert cli.main(args) == 0                        # not installed yet: named
+    assert PLUGIN_NOTE in capsys.readouterr().out
     manifest.parent.mkdir(parents=True)
     manifest.write_text("name: symbion\n")
     assert cli.main(args) == 0

@@ -57,6 +57,7 @@ def test_init_on_claude_code_links_and_registers_nothing(repo, tmp_path, capsys)
     link, no settings.json, and nothing in the project."""
     assert run("init", "--yes", store_dir=tmp_path / "store") == 0
     assert not (_home() / ".claude").exists()
+    assert not (_home() / ".agents").exists() and not (_home() / ".codex").exists()
     assert not (repo / ".claude").exists() and not (repo / "hooks").exists()
     assert cli.PLUGIN_INSTALL == "/plugin install symbion --marketplace phreakocious/symbion"
     out = capsys.readouterr().out
@@ -153,14 +154,17 @@ def test_merge_hook_merges_nothing_for_claude_code(repo, tmp_path, capsys):
 
 
 def test_init_rerun_keeps_the_link_the_registration_and_the_toml(repo, tmp_path, capsys):
+    """Codex's: on Claude Code init makes no link or hook, so nothing could relink."""
     store = tmp_path / "store"
-    run("init", "--yes", store_dir=store)
+    assert run("init", "--yes", "--agent", "codex", store_dir=store) == 0
     toml = store / "symbion.toml"
     toml.write_text(toml.read_text() + "\n# customized\n")
     capsys.readouterr()
-    assert run("init", "--yes", store_dir=store) == 0
+    assert run("init", "--yes", "--agent", "codex", store_dir=store) == 0
     out = capsys.readouterr().out
-    assert "kept" in out and "linked" not in out and "SessionStart" not in out, out
+    assert "kept hook in" in out and "linked" not in out and "wrote" not in out, out
+    link = os.path.join("skills", "symbion") + " -> "
+    assert any(ln.startswith("kept ") and link in ln for ln in out.splitlines()), out
     assert "# customized" in toml.read_text()
 
 
@@ -339,7 +343,7 @@ def test_summary_points_at_the_user_skill_before_a_write(repo, tmp_path, capsys,
     spike) it names the plugin's skill, which fills the schema in; else a
     linked skill; with neither, nothing."""
     store.ensure_store(tmp_path / "store")
-    run("add", "note", "--target", "project", store_dir=tmp_path / "store")
+    assert run("add", "note", "--target", "project", "--body", "b", store_dir=tmp_path / "store") == 0
     text, d = _summary(tmp_path, capsys)        # an empty store has FIRST_CONTACT instead
     assert "SKILL.md" not in text and d["skill"] is None
     run("init", "--yes", "--agent", "codex", store_dir=tmp_path / "store")
@@ -358,7 +362,7 @@ def test_summary_in_a_claude_shell_names_the_plugin_skill(repo, tmp_path, capsys
     """With the plugin on and the old link gone, a bare `summary` in Claude
     Code's shell named the Codex link, the first link that exists (2026-10-30)."""
     store.ensure_store(tmp_path / "store")
-    run("add", "note", "--target", "project", store_dir=tmp_path / "store")
+    assert run("add", "note", "--target", "project", "--body", "b", store_dir=tmp_path / "store") == 0
     run("init", "--yes", "--agent", "codex", store_dir=tmp_path / "store")
     settings = _home() / ".claude/settings.json"
     settings.parent.mkdir(parents=True, exist_ok=True)
@@ -395,8 +399,8 @@ def test_init_starter_toml_carries_a_resolvers_block_that_parses(repo, tmp_path)
     store = tmp_path / "store"
     assert run("init", "--yes", store_dir=store) == 0
     text = (store / "symbion.toml").read_text()
-    assert "[resolvers]" in text and "out=$(" in text and "fragment" in text
-    assert tomllib.loads(text).get("resolvers", {}) == {}
+    assert "[resolvers]" in text.splitlines() and "out=$(" in text and "fragment" in text
+    assert tomllib.loads(text)["resolvers"] == {}     # the header itself, its entries commented
 
 
 def test_init_starter_toml_offers_shared_above_its_first_table(repo, tmp_path):
@@ -573,7 +577,7 @@ def test_init_leaves_a_project_that_reads_a_store_on_it(repo, tmp_path, capsys, 
     scratch = tmp_path / "scratch-notes"
     assert run("init", "--yes", store_dir=scratch) == 0
     assert store.exists(scratch), "the store it names is what was asked for"
-    assert ((repo / ".symbion").read_text() if how == "pointer" else None) == before
+    assert ((repo / ".symbion").read_text() if (repo / ".symbion").exists() else None) == before
     out = capsys.readouterr().out
     assert f"this project reads {current}" in out and "--repoint" in out, out
 

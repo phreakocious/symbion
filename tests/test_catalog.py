@@ -78,8 +78,11 @@ def test_resolve_a_unique_case_only_match_after_substring_misses():
 
 
 def test_item_type_is_never_canonicalized(tmp_path):
-    c = cfg(tmp_path, thing="echo a")
+    """Even with a catalog of its own: without one, `item` returned early as
+    any uncatalogued type does, and its exemption was never reached."""
+    c = cfg(tmp_path, thing="echo a", item="echo 'anything typed'")
     assert catalog.canonical(c, "item", "  anything typed ") == "  anything typed "
+    assert catalog.canonical(c, "item", "anything") == "anything"   # a unique substring, kept
 
 
 def test_a_line_that_is_not_utf8_is_skipped_and_named(tmp_path, capsys):
@@ -93,8 +96,9 @@ def test_a_line_that_is_not_utf8_is_skipped_and_named(tmp_path, capsys):
 
 
 def test_command_exceeding_timeout_raises_catalog_error(tmp_path):
-    c = Config(project_root=tmp_path, catalogs={"thing": "sleep 5"}, command_timeout=1)
-    with pytest.raises(catalog.CatalogError):
+    # it prints once it wakes: an empty catalog's error would satisfy a bare raises
+    c = Config(project_root=tmp_path, catalogs={"thing": "sleep 5; echo a"}, command_timeout=1)
+    with pytest.raises(catalog.CatalogError, match="exceeded its timeout and was killed"):
         catalog.names(c, "thing")
 
 

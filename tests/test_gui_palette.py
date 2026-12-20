@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -29,6 +32,16 @@ def _groups(ctx, q):
 
 _STORES: dict = {}                  # a recorded serve's url -> its store
 _REAL_ASK = palette._ask            # before `_asks_in_process` stands in for it
+
+
+@pytest.fixture
+def refused():
+    """A loopback URL whose port is bound and never listened on, so a
+    connect there is refused and nothing else takes the port meanwhile.
+    Port 9 was assumed free, and a host may run a service there."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        yield f"http://127.0.0.1:{s.getsockname()[1]}"
 
 
 def _serving(store_dir, url, pid=None):
@@ -174,7 +187,7 @@ def test_an_ids_tail_finds_its_entry_here_to_peek_and_another_stores_to_open(rep
 
 
 def test_another_serve_is_asked_past_any_proxy_and_its_rows_read_as_text(repo, tmp_path,
-                                                                         monkeypatch):
+                                                                         monkeypatch, refused):
     """An HTTP proxy the environment named took what the person typed, and its
     answer reached the page as sent: a row's words as HTML, its link, and a
     button its `click` pressed on Enter (audit, 2026-11-08). The ask goes
@@ -200,10 +213,16 @@ def test_another_serve_is_asked_past_any_proxy_and_its_rows_read_as_text(repo, t
     monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{srv.server_port}")
     for k in ("no_proxy", "NO_PROXY"):
         monkeypatch.delenv(k, raising=False)
+    # A fresh process imports palette with the proxy already named, as a
+    # serve does: an opener built at import passed when the test named it
+    # only after this process's import (2026-11-09).
+    ask = "import sys; from symbion.gui import palette; print(palette._ask(sys.argv[1], 'what i typed'))"
     try:
-        assert _REAL_ASK("http://127.0.0.1:9", "what i typed") is None   # nothing listens at 9
+        r = subprocess.run([sys.executable, "-c", ask, refused], capture_output=True, text=True,
+                           env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")})
     finally:
         srv.shutdown()
+    assert r.stdout.strip() == "None", r.stdout + r.stderr
     assert seen == []
 
     ctx = api.resolve(str(tmp_path))
@@ -266,10 +285,10 @@ def test_the_palette_reads_no_store_but_its_own(repo, tmp_path, monkeypatch):
 
 
 def test_a_serve_that_gives_no_answer_is_said_not_counted_as_none(repo, tmp_path,
-                                                                  monkeypatch):
+                                                                  monkeypatch, refused):
     """A serve stopped, busy, or older than `/palette/here` answers nothing
     in palette.ASK_SECONDS: the box says so, and counts it with no store."""
-    assert _REAL_ASK("http://127.0.0.1:9", "x") is None, "a real ask of a port no one holds"
+    assert _REAL_ASK(refused, "x") is None, "a real ask of a port no one holds"
     ctx = api.resolve(str(tmp_path))
     _add(ctx, "note", "release close by")
     far = tmp_path / "far-notes"

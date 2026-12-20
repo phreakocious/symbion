@@ -107,6 +107,9 @@ Both verbs write through `api.py`, which the GUI calls for the same effect.
   command says how many.
 - `arc phases ID` with no names clears the phases and never refuses: each placement's
   phase becomes `null`, in board order, so the order survives.
+  2026-12-20: the clear is `arc phases ID --clear`, and no names prints the phases.
+  Twice a call meant to read the phases cleared a board, and setting them again put
+  every box in the first column.
 - `arc move ENTRY [--phase NAME] [--before ENTRY | --after ENTRY | --top]` places one
   box. The caller gives the entry id; symbion finds its arc. Without `--phase` the box
   stays in its phase; without a position it goes to the end of the phase. It writes

@@ -82,6 +82,12 @@ async def test_with_the_composer_open_a_known_file_joins_refs(user: User, ctx):
     assert _one(user, "note-refs").value == ["file:src/app.py"]
     assert _one(user, "note-on-type").value == "project"
     assert _one(user, "note-body").value == "draft"
+    # open and empty: the open composer alone makes the file a ref, not its target
+    await user.open("/")
+    user.find(marker="new-note").click()
+    _drop(user, "app.py", "print(1)\n")
+    assert _one(user, "note-refs").value == ["file:src/app.py"]
+    assert _one(user, "note-on-type").value == "project"
 
 
 async def test_a_known_file_joins_the_refs_of_a_draft_kept_over_a_reload(user: User, ctx):
@@ -192,6 +198,7 @@ async def test_the_same_long_text_dropped_twice_is_one_doc(user: User, ctx, tmp_
     _drop(user, "notes.md", LONG)
     user.find(marker="drop-save").click()
     _drop(user, "notes.md", LONG)
+    await user.should_not_see(marker="drop-doc-name")     # the known file: no second offer
     assert _one(user, "note-refs").value == ["doc:notes.md"]
     assert sorted(p.name for p in (tmp_path / "docs").iterdir()) == ["notes.md"]
 

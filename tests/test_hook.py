@@ -51,6 +51,20 @@ SRC_ENV.update({k: os.environ[k] for k in ("SYSTEMROOT", "USERPROFILE") if k in 
 TOOLS = os.pathsep.join([SYMBION_BIN, str(Path(shutil.which("git")).parent), "/usr/bin", "/bin"])
 
 
+@pytest.fixture(autouse=True)
+def _isolated_src_env(monkeypatch):
+    """SRC_ENV is built at import, before conftest gives each test its own
+    home: without these a hook's `symbion` read the real one. A test that
+    sets HOME itself still wins."""
+    for k in ("HOME", "USERPROFILE"):
+        monkeypatch.setitem(SRC_ENV, k, os.environ[k])
+
+
+def test_a_hook_reads_the_tests_home_not_the_real_one():
+    r = subprocess.run([sys.executable, "-c", "import pathlib; print(pathlib.Path.home())"],
+                       env={**SRC_ENV, "PATH": TOOLS}, capture_output=True, text=True)
+    assert Path(r.stdout.strip()) == Path(os.environ["HOME"]), r.stdout + r.stderr
+
 
 def _context(stdout):
     """What the agent reads: a JSON reply's additionalContext, else stdout

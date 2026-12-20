@@ -480,25 +480,35 @@ def read_target(cfg, ttype, name, notes) -> tuple:
     return ttype, canon_name(cfg, ttype, name, store.stored_names(notes, ttype))
 
 
+# The instruction files an agent harness loads: no verdict depends on one,
+# and an untracked one alone made every check in its repo read `unverifiable
+# (dirty tree)` for good (2026-12-15).
+INSTRUCTION_FILES = frozenset({"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md"})
+
+
 def _dirty_paths(cfg) -> list[str]:
     """`git status --porcelain -z` paths, a rename's new name. Split on NUL:
     the line form quotes a path with a space or a non-ASCII byte, and the
     stamp kept `"caf\\303\\251.txt"`, quotes and all (2026-10-09 review).
     `--no-optional-locks`: else status rewrites the project's index under
-    index.lock, and the user's own `git add` beside it refuses."""
+    index.lock, and the user's own `git add` beside it refuses. None when
+    every path is an untracked instruction file: the tree is clean then. One
+    in a new dir shows as the dir, and counts.
+    With any other path they stay, and `add -A`'s tree holds them."""
     # ponytail: status shows no edit to an assume-unchanged or skip-worktree path, so a
     # write where only such a path differs reads clean and `current`. Catching it costs every
     # write a `git ls-files -v` and a hash of each flagged path; no repo seen used the flags
     # (2026-11-26). Add both here when one does.
     fields = iter(_git(cfg, "--no-optional-locks", "status", "--porcelain", "-z")
                   .stdout.split("\0"))
-    out = []
+    out, notes = [], 0
     for f in fields:
         if f:
             out.append(f[3:])
+            notes += f[:2] == "??" and f[3:].rpartition("/")[2] in INSTRUCTION_FILES
             if "R" in f[:2] or "C" in f[:2]:
                 next(fields, None)               # -z puts the old name after the new
-    return out
+    return [] if notes == len(out) else out
 
 
 # The most changed and new bytes a dirty write hashes: `add -A` reads each in
@@ -999,9 +1009,6 @@ def branch_commits(cfg, ref: str, since: str | None = None) -> set:
 
 
 SHA_BATCH = 500                 # full shas per git call, well under 32,767 characters
-
-
-_HEX = re.compile(r"[0-9a-f]{4,64}")
 
 
 def commit_cfg(cfg, sha):

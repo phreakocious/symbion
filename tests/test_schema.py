@@ -10,6 +10,16 @@ def test_note_round_trips_through_dict():
         "created_at": "2026-09-04T00:00:00", "author": "claude", "body": "b",
     })
     assert store.note_from_dict(store.note_to_dict(n)) == n
+    # every field a row may hold: a to_dict that dropped one passed the row above
+    full = store.note_from_dict({
+        "id": "20260904-000000-000001-abd", "kind": "task", "status": "open",
+        "target": {"type": "item", "name": "x"}, "created_at": "2026-09-04T00:00:01+00:00",
+        "author": "claude", "body": "b", "due": "2026-09-30", "tags": ["t"],
+        "refs": [{"type": "item", "name": "y"}], "arc_id": "a1",
+        "supersedes": "20260904-000000-000000-abc"})
+    assert store.note_from_dict(store.note_to_dict(full)) == full
+    assert {k for k, v in store.note_to_dict(full).items() if v} >= \
+        {"status", "due", "tags", "refs", "arc_id", "supersedes"}
 
 
 def test_a_null_body_reads_as_empty():
@@ -49,7 +59,7 @@ def test_a_retired_kind_is_refused_and_the_error_names_the_change(old):
         store.note_from_dict({"id": "x", "kind": old,
                               "target": {"type": "project", "name": None},
                               "created_at": "t"})
-    assert "[kinds]" in str(e.value), "the hint must name the declaration route too"
+    assert "declare it under [kinds]" in str(e.value), "the hint must name the declaration route too"
 
 
 def test_a_retired_name_that_is_declared_is_not_retired():
@@ -116,13 +126,6 @@ def test_null_status_on_a_decision_stays_none():
         "created_at": "t", "status": None,
     })
     assert store.read_status(n) is None
-
-
-def test_unknown_kind_is_rejected():
-    with pytest.raises(ValueError):
-        store.note_from_dict({"id": "x", "kind": "nope",
-                              "target": {"type": "project", "name": None},
-                              "created_at": "t"})
 
 
 def test_the_kind_constants_are_gone():

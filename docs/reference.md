@@ -118,7 +118,9 @@ where two separate adds would store both.
   (the summary counts the parked ones and the pending pre-registrations, and
   names this list; a parked one of yours, unstarred, prints at no session start), `list
   --due-by DATE` those due by then, past due included (`--due-by 1d`: by
-  tomorrow), resolved ones too: add `--status open` for what is still owed.
+  tomorrow; `--due-by 2h` or a datetime as `--due` takes: past due by that
+  instant, a date at its day's end), resolved ones too: add `--status open` for
+  what is still owed.
   `supersede <id>
   --due ''` clears one.
 - **Untouched entries.** An open entry no one has edited through 5 active days,

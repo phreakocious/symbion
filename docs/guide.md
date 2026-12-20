@@ -350,9 +350,10 @@ validated together before any is written. Either way:
 **The first entry is a check, written now:** the state the store began at,
 which no commit message records. It pays first: dated, re-checkable, and
 visibly stale once HEAD moves. A check stamps HEAD and whether the tree is
-dirty, untracked files included. Until step 3's line is committed, the tree is
-dirty and the check reads `unverifiable (dirty tree)`. Commit the tree as it
-stands, and it reads `committed as SHA, current`, unless the write's note said it
+dirty, untracked files included, but for a new `CLAUDE.md`, `CLAUDE.local.md`,
+`AGENTS.md` or `GEMINI.md` alone in a directory that holds tracked files. If step 3 edited a tracked file, the tree is
+dirty until that edit is committed, and the check reads `unverifiable (dirty
+tree)`. Commit the tree as it stands, and it reads `committed as SHA, current`, unless the write's note said it
 stays unverifiable for good; an edit before that commit keeps it unverifiable. Files the checked command writes count too, so git-ignore
 `__pycache__/` before checking `pytest`. A check on something outside the repo
 (DNS, a host) takes `--external` and shows its age instead.
@@ -380,7 +381,7 @@ Each open box sits in one column, and the resolved boxes sit in done. `arc
 move` moves a box, and `arc todo` lists the open boxes in board order:
 
 ```bash
-symbion arc phases "$aid" todo doing review   # no names clears them
+symbion arc phases "$aid" todo doing review   # no names prints them; --clear clears
 symbion arc move <id> --phase doing           # --top, --before ID or --after ID place it in its column
 ```
 

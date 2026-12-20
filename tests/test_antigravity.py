@@ -33,6 +33,7 @@ def test_session_start_under_agy_speaks_its_inject_steps(tmp_path, monkeypatch, 
     out = _hook(tmp_path, monkeypatch, capsys)
     assert list(out) == ["injectSteps"]
     (step,) = out["injectSteps"]
+    assert list(step) == ["systemMessage"]            # no metadata beside it either
     assert list(step["systemMessage"]) == ["systemMessage"]
     assert "the canary task" in step["systemMessage"]["systemMessage"]
     assert "a trap" in (Path.home() / ".cache/symbion/gotchas/c1").read_text(encoding="utf-8")

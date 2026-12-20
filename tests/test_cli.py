@@ -105,7 +105,9 @@ def test_author_default_precedence_chain(monkeypatch):
     assert api.author_default() == "envperson"
     monkeypatch.delenv("SYMBION_AUTHOR")
 
-    # 3: CLAUDECODE, with SYMBION_AUTHOR absent.
+    # 3: CLAUDECODE, with SYMBION_AUTHOR absent, over a git user.name.
+    monkeypatch.setattr(cli.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(stdout="gitperson\n"))
     assert api.author_default() == "claude"
     monkeypatch.delenv("CLAUDECODE")
 
@@ -159,7 +161,7 @@ def test_the_users_words_sign_with_the_stores_git_name(tmp_path, capsys, monkeyp
 def test_add_echoes_the_new_id(tmp_path, capsys):
     assert run("add", "--kind", "decision", "--type", "project",
                "--body", "b", store_dir=tmp_path) == 0
-    assert capsys.readouterr().out.strip()
+    assert capsys.readouterr().out.strip() == store.load(tmp_path)[0].id
 
 
 def test_list_json_is_parseable(tmp_path, capsys):
@@ -228,13 +230,14 @@ def test_list_grep_searches_whole_bodies_and_names_what_it_hid(tmp_path, capsys)
     beside a prediction about exactly that.
     --grep reads every head's body, target name, checked and result, takes
     `a|b`, ignores case, and keeps the `N of M match` header."""
-    for i in range(30):                                   # push the hit off a 25-row page
-        run("add", "note", "--target", f"item:filler{i}", "--body", "nothing here", store_dir=tmp_path)
     run("add", "note", "--target", "project", "--body", "cache_hits will sit EMPTY", store_dir=tmp_path)
     run("add", "note", "--target", "item:config.ini parse line", "--body", "stub", store_dir=tmp_path)
     old = capsys.readouterr().out.split()[-1]
     run("add", "note", "--target", "project", "--body", "SMTP host in a body", store_dir=tmp_path)
     hid = capsys.readouterr().out.strip()
+    for i in range(30):          # newer than the hits: a grep over a 25-row page misses them
+        run("add", "note", "--target", f"item:filler{i}", "--body", "nothing here", store_dir=tmp_path)
+    capsys.readouterr()
     _commit(tmp_path, capsys)
     run("supersede", hid, "--body", "gone", store_dir=tmp_path)
     capsys.readouterr()
@@ -251,6 +254,13 @@ def test_list_grep_searches_whole_bodies_and_names_what_it_hid(tmp_path, capsys)
 
     assert run("list", "--grep", "(", store_dir=tmp_path) == 2
     assert "--grep" in capsys.readouterr().err
+    # a check's run and result: words its body and target lack
+    assert run("add", "check", "--target", "item:k", "--checked", "zqx-runner", "--result",
+               "qzx-verdict", store_dir=tmp_path) == 0
+    capsys.readouterr()
+    for word in ("zqx-runner", "qzx-verdict"):
+        run("list", "--grep", word, "--json", store_dir=tmp_path)
+        assert [r["target"]["name"] for r in json.loads(capsys.readouterr().out)] == ["k"], word
 
 
 def test_list_grep_reads_tags(tmp_path, capsys):
@@ -624,9 +634,11 @@ def test_add_names_the_open_heads_already_on_its_target(tmp_path, capsys):
     run("add", "note", "--target", "item:x", "--body", "stub", store_dir=tmp_path)
     err = capsys.readouterr().err
     assert "1 open on item:x; " in err and "supersede" in err and f"\nnote:   {task}  stub\n" in err, err
-    for target in ("item:fresh", "project"):
-        run("add", "task", "--target", target, "--body", "stub", store_dir=tmp_path)
-        assert "open on" not in capsys.readouterr().err, target
+    for target in ("item:fresh", "project"):     # a body of its own: a twin writes nothing
+        assert run("add", "task", "--target", target, "--body", f"stub on {target}",
+                   store_dir=tmp_path) == 0
+        out, err = capsys.readouterr()
+        assert out.strip() and "open on" not in err, (target, err)
 
 
 def test_the_open_rows_note_lists_the_entries_the_body_cites_first(tmp_path, capsys):
@@ -722,6 +734,13 @@ def test_a_compaction_lets_the_once_a_session_notes_speak_again(
     under the session id used by either harness's CLI commands."""
     monkeypatch.setenv(session_env, "s1")
     n = iter(range(9))
+    # the session's first start, so the compaction below is not its first too;
+    # an empty store's summary returns before it marks one
+    assert run("add", "note", "--target", "item:z", "--body", "first row", store_dir=tmp_path) == 0
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(
+        b'{"session_id": "s1", "hook_event_name": "SessionStart", "source": "startup"}')))
+    assert run("summary", "--hook", store_dir=tmp_path) == 0
+    capsys.readouterr()
 
     def err(*args):
         assert run(*args, store_dir=tmp_path) == 0
@@ -894,6 +913,63 @@ def test_a_gotcha_write_shows_the_cut_the_hook_will_print(tmp_path, capsys):
     for argv in (("supersede", plain, "--add-tag", "retired"),
                  ("add", "note", "--target", "item:x", "--tag", "gotcha", "--body", long)):
         assert "gotcha hook shows" not in write(*argv)[1], "the hook prints neither"
+
+
+def test_a_long_gotcha_lead_is_refused_once_in_an_agent_session(tmp_path, capsys, monkeypatch):
+    """The note after the write cost a second version each time it was taken,
+    in session after session (2026-11-26 to 12-19). In an agent session the
+    first try of a write that leaves a gotcha's first paragraph past
+    GOTCHA_CHARS is refused, and the same command again writes it. An append
+    below a long one, a lead that fits, a write with no session and a cache
+    it cannot mark keep the note after the write."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _declare(tmp_path, '[catalogs]\nfile = "echo a.py; echo b.py; echo c.py; echo d.py"\n')
+    long = "The trap and its fix. " + "evidence " * 30
+    head = "a gotcha's first paragraph runs"
+
+    def write(*argv):
+        rc = run(*argv, store_dir=tmp_path)
+        c = capsys.readouterr()
+        return rc, c.out.strip(), c.err
+
+    gotcha = ("add", "note", "--target", "file:a.py", "--tag", "gotcha", "--body", long)
+    rc, first, err = write(*gotcha)
+    assert rc == 0 and head not in err and "gotcha hook shows" in err, "no session: the note"
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
+    n = len(store.load(tmp_path))
+    rc, _, err = write(*gotcha[:-1], long + "again")
+    assert rc == 1 and f"add: nothing was written: {head} {len(long) + 5} chars on file:a.py, " \
+        in err, err
+    assert "run the same command again" in err and len(store.load(tmp_path)) == n
+    rc, nid, err = write(*gotcha[:-1], long + "again")
+    assert rc == 0 and "gotcha hook shows" in err and len(store.load(tmp_path)) == n + 1, err
+    assert write(*gotcha[:-1], "The trap.\n\n" + long)[0] == 0, "a lead that fits"
+    assert write("supersede", first, "--append", "--body", long + " below")[0] == 0, \
+        "an append below a long one moves no lead"
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text("".join(json.dumps({"kind": "note", "body": long + str(i), "tags": ["gotcha"],
+                                        "target": {"type": "file", "name": "b.py"}}) + "\n"
+                            for i in range(2)))
+    rc, _, err = write("add", "--from-json", str(rows))
+    assert rc == 1 and f"2 gotchas' first paragraphs run {len(long) + 1} chars on file:b.py, " \
+        f"{len(long) + 1} chars on file:b.py, and the hook" in err, err
+    assert write("add", "--from-json", str(rows))[0] == 0
+    _, plain, _ = write("add", "note", "--target", "file:c.py", "--body", long + "plain")
+    for argv in (("supersede", plain, "--add-tag", "gotcha"),
+                 ("supersede", plain, "--tag", "gotcha", "--body", long + "replaced")):
+        rc, _, err = write(*argv)
+        assert rc == 1 and f"supersede: nothing was written: {head}" in err, (argv, err)
+        assert write(*argv)[0] == 0, argv
+    for i, how in enumerate((("--prepend", "--body", long + "prepended"),
+                             ("--replace", "Fits 1.", long + "swapped"))):
+        _, short, _ = write("add", "note", "--target", "file:d.py", "--tag", "gotcha",
+                            "--body", f"Fits {i}.")
+        assert write("supersede", short, *how)[0] == 1, how
+        assert write("supersede", short, *how)[0] == 0, how
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "file"))      # a cache it cannot mark
+    rc, _, err = write(*gotcha[:-1], long + "unmarked")
+    assert rc == 0 and "gotcha hook shows" in err, err
 
 
 def test_a_gotcha_no_hook_can_print_says_so(tmp_path, capsys):
@@ -1160,8 +1236,10 @@ def test_add_tag_preserves_existing_tags(tmp_path, capsys):
     assert set(head.tags) == {"keepme", "priority"}
 
 
-def test_arc_todo_unknown_id_exits_1(tmp_path):
+def test_arc_todo_unknown_id_exits_1(tmp_path, capsys):
+    store.ensure_store(tmp_path)        # with no store, the refusal is the store's
     assert run("arc", "todo", "nope", store_dir=tmp_path) == 1
+    assert capsys.readouterr().err == "no arc 'nope'; no arcs yet (arc create)\n"
 
 
 def test_an_unknown_arc_names_the_arcs_or_the_near_miss(tmp_path, capsys):
@@ -1390,7 +1468,7 @@ def test_a_batch_add_ends_with_its_catalog_misses(tmp_path, capsys, monkeypatch)
     assert run("add", "--from-json", "-", store_dir=tmp_path) == 0
     last = _sans_pending(capsys.readouterr().err).splitlines()[-1]
     assert last == "note: 1 of 3 names not in their catalog, stored as typed: file:typo.py", last
-    run("add", "note", "--target", "file:other.py", store_dir=tmp_path)
+    assert run("add", "note", "--target", "file:other.py", "--body", "b", store_dir=tmp_path) == 0
     assert "not in their catalog" not in capsys.readouterr().err, "one entry: its own note suffices"
 
 
@@ -1491,10 +1569,16 @@ def test_a_catalog_name_with_a_dot_segment_its_catalog_lacks_is_refused(repo, tm
     assert [n.target.name for n in store.load(tmp_path)] == ["../shared/x"]
 
 
-def test_reconcile_without_flags_mutates_nothing(tmp_path):
+def test_reconcile_without_flags_mutates_nothing(tmp_path, capsys):
+    """With rename evidence, so a plain run that applied it would show."""
     aid = _seeded_reconcile_arc(tmp_path)
+    (tmp_path / "symbion.toml").write_text(
+        '[catalogs]\nthing = "printf \'live1\\\\nrenamed1\\\\n\'"\n'
+        '[renames]\nthing = "printf \'stale1\\\\trenamed1\\\\n\'"\n')
     before = store.load(tmp_path)
-    assert run("arc", "reconcile", aid, store_dir=tmp_path) == 0
+    capsys.readouterr()
+    assert run("arc", "reconcile", aid, "--json", store_dir=tmp_path) == 0
+    assert "renamed" in {r["status"] for r in json.loads(capsys.readouterr().out)}
     assert store.load(tmp_path) == before
 
 
@@ -2459,10 +2543,9 @@ def test_main_reports_a_clean_error_on_broken_toml(tmp_path, capsys):
 
 
 def test_add_status_on_a_stateless_kind_is_a_clean_error_not_a_traceback(tmp_path, capsys):
-    assert run("add", "--kind", "decision", "--type", "project",
+    assert run("add", "--kind", "decision", "--type", "project", "--body", "b",
                "--status", "resolved", store_dir=tmp_path) == 1
-    err = capsys.readouterr().err
-    assert "Traceback" not in err
+    assert "status is not valid" in capsys.readouterr().err
 
 
 def test_cli_resolve_on_a_stateless_kind_is_a_clean_error_not_a_traceback(tmp_path, capsys):
@@ -2980,11 +3063,11 @@ def test_add_from_json_reads_stdin_and_a_bad_row_writes_nothing(tmp_path, capsys
     leave 29 rows behind to supersede by hand. Both directions: the good row
     on line 1 is NOT written, and the error names line 2."""
     monkeypatch.setattr("sys.stdin", io.StringIO(
-        '{"kind": "note", "target": {"type": "project"}}\n'
-        '{"kind": "note", "target": {"type": "project"}, "id": "minted-by-hand"}\n'))
+        '{"kind": "note", "target": {"type": "project"}, "body": "good"}\n'
+        '{"kind": "note", "target": {"type": "project"}, "body": "b", "id": "minted-by-hand"}\n'))
     assert run("add", "--from-json", "-", store_dir=tmp_path) == 1
     err = capsys.readouterr().err
-    assert "line 2" in err and "id" in err
+    assert "line 2" in err and "'id'" in err, err
     assert store.load(tmp_path) == []
 
 
@@ -3041,7 +3124,7 @@ def test_from_json_refuses_a_key_of_the_wrong_type_before_it_writes(
     stored garbage at exit 0 (`"tags": "pri"` as three one-letter tags, a
     number as a status), or wrote the row and then crashed (2026-10-06)."""
     row = {"kind": "check" if key in ("checked", "result") else "task",
-           "target": {"type": "item", "name": "x"}, key: bad}
+           "target": {"type": "item", "name": "x"}, "body": "b", key: bad}
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(row) + "\n"))
     assert run("add", "--from-json", "-", store_dir=tmp_path) == 1
     err = capsys.readouterr().err
@@ -3178,7 +3261,7 @@ def test_resolve_and_supersede_refuse_the_measures_add_refuses(tmp_path, capsys,
 def test_from_json_measurements_are_flat_finite_and_named(tmp_path, capsys, monkeypatch, bad):
     """json.loads reads NaN and Infinity, and True is an int to Python."""
     monkeypatch.setattr("sys.stdin", io.StringIO(
-        f'{{"kind": "note", "target": "item:x", "measurements": {bad}}}\n'))
+        f'{{"kind": "note", "target": "item:x", "body": "b", "measurements": {bad}}}\n'))
     assert run("add", "--from-json", "-", store_dir=tmp_path) == 1
     err = capsys.readouterr().err
     assert "line 1: measurement" in err and "Traceback" not in err, err
@@ -3221,9 +3304,11 @@ def test_add_from_json_fed_list_json_says_what_it_reads(tmp_path, capsys, monkey
 
 def test_add_from_json_names_the_line_of_a_bad_status(tmp_path, capsys):
     src = tmp_path / "entries.jsonl"
-    src.write_text('{"kind": "decision", "target": {"type": "project"}, "status": "open"}\n')
+    src.write_text('{"kind": "decision", "target": {"type": "project"}, "body": "b", '
+                   '"status": "open"}\n')
     assert run("add", "--from-json", str(src), store_dir=tmp_path) == 1
-    assert "line 1" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "line 1" in err and "status is not valid" in err, err
 
 
 def test_add_without_kind_and_type_or_from_json_is_a_usage_error(tmp_path, capsys):
@@ -3251,7 +3336,8 @@ def test_list_arc_shows_resolved_items_that_todo_hides(tmp_path, capsys):
     run("add", "--kind", "task", "--type", "item", "--name", "t",
         "--arc-id", aid, store_dir=tmp_path)
     nid = capsys.readouterr().out.strip()
-    run("add", "--kind", "task", "--type", "item", "--name", "elsewhere", store_dir=tmp_path)
+    assert run("add", "--kind", "task", "--type", "item", "--name", "elsewhere",
+               "--body", "not in the arc", store_dir=tmp_path) == 0
     run("resolve", nid, store_dir=tmp_path)
     capsys.readouterr()
     run("arc", "todo", aid, "--json", store_dir=tmp_path)
@@ -3262,7 +3348,7 @@ def test_list_arc_shows_resolved_items_that_todo_hides(tmp_path, capsys):
 
 
 def test_list_arc_unknown_id_exits_1(tmp_path, capsys):
-    run("add", "--kind", "note", "--type", "project", store_dir=tmp_path)
+    assert run("add", "--kind", "note", "--type", "project", "--body", "b", store_dir=tmp_path) == 0
     assert run("list", "--arc", "nope", store_dir=tmp_path) == 1
     assert "nope" in capsys.readouterr().err
 
@@ -3274,10 +3360,11 @@ def test_add_ref_with_an_unknown_type_is_refused_on_both_paths(tmp_path, capsys,
     assert run("add", "--kind", "note", "--type", "project", "--ref", "fil:x", "--body", "stub", store_dir=tmp_path) == 1
     assert "fil" in capsys.readouterr().err
     monkeypatch.setattr("sys.stdin", io.StringIO(
-        '{"kind": "note", "target": {"type": "project"}, "refs": [{"type": "fil", "name": "x"}]}\n'))
+        '{"kind": "note", "target": {"type": "project"}, "body": "b", '
+        '"refs": [{"type": "fil", "name": "x"}]}\n'))
     assert run("add", "--from-json", "-", store_dir=tmp_path) == 1
     err = capsys.readouterr().err
-    assert "line 1" in err and "fil" in err
+    assert "line 1" in err and "unknown ref type 'fil'" in err, err
     assert store.load(tmp_path) == []
     assert run("add", "--kind", "note", "--type", "project", "--ref", "item:x", "--body", "stub", store_dir=tmp_path) == 0
 
@@ -3303,7 +3390,9 @@ def test_a_target_name_is_present_exactly_when_the_type_is_not_project(
     in one adopter store, written for named subjects), and a nameless item
     printed as `item:None` with a hint to query the literal name "None"."""
     if stdin:
-        monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+        monkeypatch.setattr("sys.stdin", io.StringIO(stdin.replace("}}", '}, "body": "b"}')))
+    else:
+        argv = [*argv, "--body", "b"]
     assert run(*argv, store_dir=tmp_path) == 1
     assert says in capsys.readouterr().err
     assert not store.exists(tmp_path) or store.load(tmp_path) == []
@@ -3940,6 +4029,42 @@ def test_add_body_file_reads_a_path_and_a_dash_reads_stdin(tmp_path, capsys,
         sorted([prose, prose + " piped"])
 
 
+def test_result_and_checked_take_a_file_and_a_dash_reads_stdin(tmp_path, capsys, monkeypatch):
+    """A verdict with an apostrophe had no safe quoting: single quotes end at
+    it, double quotes run backticks and expand `$`, and the shell changed
+    verdicts' text (2026-11-26 to 12-19). --result-file and
+    --checked-file read it as --body-file reads a body, on add, resolve and
+    supersede; one call reads stdin once."""
+    text = "0.65's batch held `x` at $5"
+    f = tmp_path / "v.txt"
+    f.write_text(text + "\n")
+    monkeypatch.setattr("sys.stdin", io.StringIO(text + " piped\n"))
+    assert run("add", "check", "--target", "project", "--body", "a", "--checked-file", str(f),
+               "--result-file", "-", store_dir=tmp_path) == 0
+    cid = capsys.readouterr().out.strip()
+    n = store.load(tmp_path)[0]
+    assert (n.checked, n.result) == (text, text + " piped")
+    assert run("add", "prediction", "--target", "project", "--body", "p", "--checked", "c",
+               store_dir=tmp_path) == 0
+    pid = capsys.readouterr().out.strip()
+    assert run("resolve", pid, "--result-file", str(f), store_dir=tmp_path) == 0
+    # the tag-only fast path must not drop it (it once dropped a new field)
+    assert run("supersede", cid, "--add-tag", "x", "--checked-file", str(f), "--result-file",
+               str(f), store_dir=tmp_path) == 0
+    capsys.readouterr()
+    heads = {n.id: n for n in store.heads(store.load(tmp_path))}
+    assert heads[pid].result == text and heads[cid].tags == ("x",)
+    assert (heads[cid].checked, heads[cid].result) == (text, text)
+    assert run("add", "check", "--target", "project", "--body-file", "-", "--checked", "c",
+               "--result-file", "-", store_dir=tmp_path) == 1
+    assert "--body-file and --result-file both read stdin" in capsys.readouterr().err
+    assert run("add", "check", "--target", "project", "--body", "b", "--checked", "c",
+               "--result", "r", "--result-file", str(f), store_dir=tmp_path) == 2
+    (tmp_path / "blank").write_text("\n")
+    assert run("resolve", pid, "--result-file", str(tmp_path / "blank"), store_dir=tmp_path) == 1
+    assert "read nothing but whitespace" in capsys.readouterr().err
+
+
 def test_body_and_body_file_together_are_refused(tmp_path, capsys):
     """Two sources for one field is a silent coin flip; argparse refuses it.
     Assert the REASON, not just the 2 -- an unrecognized flag exits 2 as well,
@@ -4487,6 +4612,7 @@ def test_a_fresh_store_keeps_a_predictions_registered_text(repo, tmp_path, capsy
     rows = {n.id: n for n in store.load(tmp_path)}
     assert rows[rows[pid].supersedes].body == "x rises" and len(rows) == 2, \
         "a prediction keeps its registered text"
+    assert store.read_status(rows[pid]) == "open", "a pre-registration: status and verdict"
 
 
 def test_add_kind_choices_come_from_the_table_and_the_error_names_it(tmp_path, capsys):
@@ -4794,15 +4920,18 @@ def test_the_arc_flag_takes_both_spellings_on_every_verb(tmp_path, capsys):
     store.ensure_store(tmp_path)
     run("arc", "create", "--name", "A", "--scope", "item", store_dir=tmp_path)
     aid = capsys.readouterr().out.strip()
+    # --arc is also argparse's abbreviation of --arc-id: each verb takes --arc-id itself
     assert run("add", "--kind", "task", "--type", "item", "--name", "x", "--arc", aid, "--body", "stub",
                store_dir=tmp_path) == 0
+    assert run("add", "--kind", "task", "--type", "item", "--name", "z", "--arc-id", aid,
+               "--body", "stub", store_dir=tmp_path) == 0
     run("add", "--kind", "task", "--type", "item", "--name", "y", "--body", "stub", store_dir=tmp_path)
     other = capsys.readouterr().out.split()[-1]
-    assert run("supersede", other, "--arc", aid, store_dir=tmp_path) == 0
+    assert run("supersede", other, "--arc-id", aid, store_dir=tmp_path) == 0
     capsys.readouterr()
     for flag in ("--arc", "--arc-id"):
         assert run("list", flag, aid, "--json", store_dir=tmp_path) == 0
-        assert {r["target"]["name"] for r in json.loads(capsys.readouterr().out)} == {"x", "y"}
+        assert {r["target"]["name"] for r in json.loads(capsys.readouterr().out)} == {"x", "y", "z"}
 
 
 def test_context_refuses_an_unknown_target_type(tmp_path, capsys):
@@ -4926,11 +5055,17 @@ def test_a_null_word_is_not_a_verdict(tmp_path, capsys):
 
 
 def test_resolve_help_names_no_label(tmp_path, capsys):
+    parser = cli._build_parser(frozenset(), frozenset(), frozenset(), tmp_path, K.DEFAULT_KINDS)
     with pytest.raises(SystemExit):
-        cli._build_parser(frozenset(), frozenset(), frozenset(), tmp_path,
-                          K.DEFAULT_KINDS).parse_args(["resolve", "--help"])
+        parser.parse_args(["resolve", "--help"])
     out = capsys.readouterr().out
     assert "open entry" in out and "bug/task" not in out
+    # what it closes, in any words: --body's help names question and idea on purpose
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    resolve = sub.choices["resolve"]
+    (id_help,) = [a.help or "" for a in resolve._actions if a.dest == "id"]
+    said = f"{resolve.description or ''} {id_help}"
+    assert not [k for k in K.DEFAULT_KINDS if re.search(rf"\b{k}\b", said)], said
 
 
 @pytest.mark.parametrize("argv, names", [
@@ -4985,6 +5120,7 @@ def test_a_read_guess_runs_as_its_form_and_says_so_once_a_session(guess, form, t
     run("add", "task", "--target", "item:a", "--body", "drawer design, x.y", store_dir=tmp_path)
     run("add", "note", "--target", "item:b", "--body", "xzy", "--author", "ada",
         store_dir=tmp_path)
+    run("add", "note", "--target", "item:c", "--body", "a drawer alone", store_dir=tmp_path)  # not "drawer design"
     capsys.readouterr()
     assert run(*form, "--json", store_dir=tmp_path) == 0
     want = capsys.readouterr()
@@ -5077,9 +5213,7 @@ def test_supersede_takes_append_file_and_prepend_file(tmp_path, capsys, monkeypa
     # the split value's next word fills the optional KIND, whose error listed
     # the kinds (dogfood, 2026-09-29: with --kind already given)
     (["add", "--kind", "note", "--target", "project", "--ref", "item:login", "page", "timeout"],
-     'a value with spaces needs quotes: --target "item:a b"'),
-    (["add", "--kind", "note", "--target", "project", "--ref", "item:login", "page"],
-     'a value with spaces needs quotes: --target "item:a b"'),
+     'a value with spaces needs quotes: --ref "item:a b"'),
     (["add", "--target", "item:login", "page", "timeout"],
      'a value with spaces needs quotes: --target "item:a b"'),
     (["add", "bgu", "--target", "item:x"], "invalid kind 'bgu' (choose from"),
@@ -5196,6 +5330,8 @@ def test_a_bare_target_that_is_a_file_on_disk_is_shown_files_form(repo, tmp_path
     monkeypatch.chdir(repo / "src")
     assert "--target file:x.py, or --type file --name x.py" in \
         err("add", "bug", "--target", "x.py", "--body", "b")
+    # from src/, src/x.py is no file here: the checkout's root decides
+    assert "--target file:src/x.py" in err("add", "bug", "--target", "src/x.py", "--body", "b")
 
 
 @pytest.mark.parametrize("argv, fixed", [
@@ -5232,14 +5368,15 @@ def test_a_stray_word_beside_a_body_file_names_no_body(tmp_path, capsys):
 
 @pytest.mark.parametrize("argv, flag", [
     (["context", "--target", "item:x", "--open"], "--status"),
-    (["show", "x", "--search", "y"], "--grep"),
+    (["show", "x", "--text", "y"], "--grep"),       # --search's guess moved to list's
 ])
 def test_a_flag_hint_names_only_a_flag_the_verb_takes(tmp_path, capsys, argv, flag):
     """`list --text x` said `use --body`, and `list` takes no --body: the next
     try failed too (dogfood, 2026-10-14). A hint the verb cannot take is left out."""
     assert run(*argv, store_dir=tmp_path) == 2
     err = capsys.readouterr().err
-    assert "unrecognized arguments" in err and f"use {flag}" not in err, err
+    # no hint at all: --text's names --body first, which show lacks as well
+    assert "unrecognized arguments" in err and f"use {flag}" not in err and "use --" not in err, err
 
 
 def test_an_unknown_flags_value_is_not_read_as_a_split_value(tmp_path, capsys):
@@ -5262,7 +5399,8 @@ def test_several_pairs_after_one_measure_name_the_flag_per_pair(tmp_path, capsys
     2026-10-08): `--measure` takes one pair per flag."""
     assert run(*argv, store_dir=tmp_path) == 2
     err = capsys.readouterr().err
-    assert "each KEY=VALUE needs its own --measure: --measure b=2" in err, err
+    pairs = " ".join(f"--measure {p}" for p in argv[argv.index("a=1") + 1:])   # each stray pair
+    assert f"each KEY=VALUE needs its own --measure: {pairs}" in err, err
     assert "needs quotes" not in err, err
 
 
@@ -5363,7 +5501,7 @@ def test_a_ref_to_an_item_no_row_names_says_so(tmp_path, capsys):
 def test_a_big_batch_of_new_items_is_one_note_and_no_guesses(tmp_path, capsys, monkeypatch):
     """500 new item names took 8 s of typo guesses after the write, and 500
     note lines (audit, 2026-11-08). Past the cap: one line, and no guess."""
-    run("add", "task", "--target", "item:stored", store_dir=tmp_path)
+    assert run("add", "task", "--target", "item:stored", "--body", "b", store_dir=tmp_path) == 0
     called = []
     monkeypatch.setattr(cli.catalog, "did_you_mean", lambda *a: called.append(a) or "")
     n = cli._GUESS_CAP + 1
@@ -5391,8 +5529,11 @@ def test_a_new_item_a_letter_off_a_stored_one_says_did_you_mean(tmp_path, capsys
     assert ("note: no other entry names item:Parser timout; did you mean 'parser timeout'?\n"
             in capsys.readouterr().err)
     for name in ("nightly run 2099-01-07", "a fresh thread", "parser timeout"):
-        assert run("add", "task", "--target", f"item:{name}", "--body", "stub", store_dir=tmp_path) == 0
-        assert "did you mean" not in capsys.readouterr().err, name
+        # a body of its own: `parser timeout` with `stub` again is a twin, and writes nothing
+        assert run("add", "task", "--target", f"item:{name}", "--body", f"stub {name}",
+                   store_dir=tmp_path) == 0
+        err = capsys.readouterr().err
+        assert "already stored" not in err and "did you mean" not in err, (name, err)
     assert run("add", "note", "--target", "project", "--ref", "item:parser timeot", "--body", "stub",
                store_dir=tmp_path) == 0
     assert ("so this ref starts a new item; did you mean 'parser timeout', 'Parser timout'?"
@@ -5513,6 +5654,8 @@ def test_a_verdict_row_with_no_checked_says_so(tmp_path, capsys):
     assert run("add", "check", "--target", "project", "--body", "x", store_dir=tmp_path) == 0
     err = capsys.readouterr().err
     assert "note: no --checked on this check entry: it has a state but names no run" in err, err
+    assert run("add", "check", "--target", "project", "--result", "ok", store_dir=tmp_path) == 0
+    assert "no --checked" in capsys.readouterr().err, "a result alone names no run"
     for argv in (["add", "check", "--target", "project", "--checked", "pytest", "--result", "ok"],
                  ["add", "task", "--target", "project", "--body", "x"]):
         assert run(*argv, store_dir=tmp_path) == 0
@@ -5595,7 +5738,8 @@ def test_a_batch_says_each_kind_of_warning_once(tmp_path, capsys, monkeypatch):
         "'parser timeout'?"], err
     assert [ln for ln in notes if "later than this write's clock" in ln] == [
         "note: ~04:13Z, ~04:14Z, ~04:15Z, ~04:16Z are later than this write's clock, 04:09Z: a "
-        "time meant as now is wrong (`date -u`); a planned one is fine"], err
+        "time meant as now is wrong (`date -u`); a planned one is fine. This note reads times 2 "
+        "to 15 minutes ahead only"], err
 
 
 def test_a_held_warning_is_one_line_with_single_spaces():
@@ -5642,6 +5786,39 @@ def test_a_time_ahead_of_the_writes_clock_says_so(tmp_path, capsys, monkeypatch)
                       ("At 00:07Z 10-12 hrs.", "00:07Z"), ("At 00:08Z 10-20 secs.", "00:08Z")):
         assert run("add", "note", "--target", "project", "--body", body, store_dir=tmp_path) == 0
         assert f"note: {tok} is later than this write's clock, 23:55Z" in capsys.readouterr().err, body
+
+
+def test_an_x_minute_time_typed_as_now_says_so(tmp_path, capsys, monkeypatch):
+    """Hourly loops typed `22:3xZ` as now, where their rules forbid it, and the
+    future note missed each one that was not ahead (2026-12-08 to 12-20). An
+    x-minute time whose ten minutes hold the clock, or end at most ten
+    before it, with no clock reading beside it, draws a note. A reading
+    beside it, an older decade, another day, a `not` and a full time stay
+    quiet."""
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T04:09:30+00:00")     # far from any real today
+    head = "is a time typed as now, near this write's clock, 04:09Z"
+    for i, (body, tok) in enumerate((("Scored 04:0xZ.", "04:0xZ"), ("Ran ~03:5xZ.", "~03:5xZ"),
+                                     ("Read Sat Jan 10 04:0x UTC 2026.", "04:0x UTC"),
+                                     ("At 2026-01-10T04:0xZ.", "2026-01-10T04:0xZ"))):
+        assert run("add", "note", "--target", "project", "--body", f"{i} {body}",
+                   store_dir=tmp_path) == 0
+        assert f"note: {tok} {head}" in capsys.readouterr().err, body
+    for i, body in enumerate(("Ran 03:4xZ.", "Ran 04:0xZ, read 04:09:12Z by date -u.",
+                              "Ran 04:0xZ 01-09.", "Ran later, not 04:0xZ.", "At 04:05Z.",
+                              "Next at 04:1xZ.")):
+        assert run("add", "note", "--target", "project", "--body", f"q{i} {body}",
+                   store_dir=tmp_path) == 0
+        assert "typed as now" not in capsys.readouterr().err, body
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T00:03:30+00:00")      # past midnight
+    assert run("add", "note", "--target", "project", "--body", "Ran 23:5xZ.", store_dir=tmp_path) == 0
+    assert "note: 23:5xZ is a time typed as now, near this write's clock, 00:03Z" \
+        in capsys.readouterr().err
+    tid = run("add", "task", "--target", "project", "--body", "t", store_dir=tmp_path)
+    tid = capsys.readouterr().out.strip()
+    for verb in (("resolve", tid, "--body", "Done 00:0xZ."),
+                 ("supersede", tid, "--append", "--body", "Seen 00:0xZ again.")):
+        assert run(*verb, store_dir=tmp_path) == 0
+        assert "note: 00:0xZ is a time typed as now" in capsys.readouterr().err, verb
 
 
 def test_a_time_as_date_u_prints_it_is_read_too(tmp_path, capsys, monkeypatch):
@@ -5717,6 +5894,8 @@ def test_a_pre_registration_with_a_time_ahead_of_the_clock_is_refused_once(tmp_p
     rc, err = add("prediction", "Ran ~19:3xZ, again.")
     assert rc == 1 and "add: nothing was written: ~19:3xZ is later than the clock, 19:24Z" in err
     assert "a planned one: run the same command again" in err, err
+    # A rerun 8 s later named one time fewer, and nothing said why (2026-12-19).
+    assert "The check reads times 2 to 15 minutes ahead only" in err, err
     assert len(store.load(tmp_path)) == n
     assert add("prediction", "Ran ~19:3xZ, again.")[0] == 0
     assert len(store.load(tmp_path)) == n + 1
@@ -6190,13 +6369,16 @@ def test_a_project_row_that_repeats_an_open_rows_first_line_names_it(tmp_path, c
     first, _ = add("**The cache never expires on restart.**\n\ndetail one")
     _, err = add("**The build is slow on a cold cache.**\n\nother")
     assert "open on project" not in err, "distinct first lines stay silent"
-    _, err = add("Done.")
-    _, err = add("Done.")
-    assert "open on project" not in err, "a short first line is not a title"
+    _, err = add("Done.\n\na")
+    _, err = add("Done.\n\nb")                # not a twin: the second writes
+    assert "already stored" not in err and "open on project" not in err, \
+        "a short first line is not a title"
     _, err = add("The cache never expires on RESTART.\n\nrevised detail")
     assert "note: 1 open on project: with this title; " in err, err
     # each row with its lead, so a duplicate shows without a `show` (2026-10-07)
     assert f"\nnote:   {first}  The cache never expires on restart. detail one\n" in err, err
+    _, err = add("The cache never expires on restart. It drops every entry at boot.")
+    assert "open on project: with this title; " in err, "a plain line's title is its first sentence"
     # The measured pair: a bold title with its detail on the same line, then
     # the same title alone. The title is the bold lead, else the first sentence.
     lead, _ = add("**Handoffs keep symbion workarounds after the fix.** one handoff still says X.")
@@ -6271,10 +6453,10 @@ def test_an_arc_target_or_ref_names_an_arc(tmp_path, capsys):
     assert run("add", "note", "--target", "project", "--ref", f"arc:{aid}", "--body", "x",
                store_dir=tmp_path) == 0
     nid = capsys.readouterr().out.strip()
-    assert run("add", "note", "--target", f"arc:{aid}", "--body", "x", store_dir=tmp_path) == 0
+    assert run("add", "note", "--target", f"arc:{aid}", "--body", "y", store_dir=tmp_path) == 0
     assert run("supersede", nid, "--ref", "arc:nosuch", store_dir=tmp_path) == 1
     assert run("resolve", nid, "--ref", "arc:nosuch", store_dir=tmp_path) == 1
-    assert len(store.load(tmp_path)) == 2
+    assert len(store.load(tmp_path)) == 3
 
 
 def test_an_open_pre_registration_names_its_registration_date(tmp_path, capsys):
@@ -6844,13 +7026,16 @@ def test_a_row_keeps_its_labels_in_every_summary_block(tmp_path, capsys, monkeyp
     assert line("mine").startswith("  priority [task] item:mine "), line("mine")
 
 
-def test_a_full_row_says_when_and_by_whom_and_what_it_revises(tmp_path, capsys):
+def test_a_full_row_says_when_and_by_whom_and_what_it_revises(tmp_path, capsys, monkeypatch):
     """Text `show` had no date, no author and no earlier versions; only
     --json carried created_at and supersedes (newcomer walk-through,
-    2026-09-26). The id is a timestamp no human reads as one."""
+    2026-09-26). The id is a timestamp no human reads as one. The two
+    writes are a minute apart: in one second, either time read right."""
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T12:00:00+00:00")
     run("add", "note", "--target", "item:x", "--body", "v1", "--author", "ada",
         store_dir=tmp_path)
     old = capsys.readouterr().out.strip()
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T12:01:00+00:00")
     run("supersede", old, "--body", "v2", "--author", "sam", store_dir=tmp_path)
     new = capsys.readouterr().out.strip()
     rows = {n.id: n for n in store.load(tmp_path)}
@@ -6923,7 +7108,7 @@ def test_an_addition_does_not_take_the_raisers_authorship(tmp_path, capsys):
         f"earlier version saved as {head.supersedes}")
 
 
-def test_list_since_keeps_the_rows_written_in_a_window(tmp_store, tmp_path, capsys):
+def test_list_since_keeps_the_rows_written_in_a_window(tmp_store, tmp_path, capsys, east_of_utc):
     """An adopter's agent typed `symbion list --since 2h` to see what the
     last hours wrote, and got `unrecognized arguments` (measured 2026-09-25).
     `git log --since` is the convention: a span back from now, a date, or a
@@ -7164,7 +7349,7 @@ def test_reconcile_reports_a_prediction_as_needing_a_result(tmp_path, capsys):
     capsys.readouterr()
     assert run("arc", "reconcile", aid, "--resolve-stale", store_dir=tmp_path) == 0
     out = capsys.readouterr().out
-    assert "STALE    thing:stale2" in out and "needs --result" in out
+    assert "STALE    thing:stale2  (no catalog entry; needs --result)" in out, out
     assert "applied: 0 re-targeted and 0 re-pointed (renamed, whole store), 1 resolved (stale), 1 skipped (needs --result)" in out
 
 
@@ -7258,15 +7443,17 @@ from _resolvers import reading_store, calls
 
 
 def _reading_add(store_dir, name, *extra):
+    """A body per name: two neighbours resolve to one target, and with one
+    body the second add was a twin that wrote nothing."""
     return run("add", "--kind", "note", "--type", "reading", "--name", name,
-               "--body", "x", *extra, store_dir=store_dir)
+               "--body", f"x {name}", *extra, store_dir=store_dir)
 
 
 def test_add_stores_the_resolvers_answer(repo, tmp_path, capsys):
     s = reading_store(tmp_path)
     assert _reading_add(s, "40.40") == 0
     assert _reading_add(s, "40.45") == 0
-    assert {n.target.name for n in store.load(s)} == {"40.40"}
+    assert [n.target.name for n in store.load(s)] == ["40.40", "40.40"]
 
 
 def test_add_from_json_batch_of_neighbours_stores_one_target(repo, tmp_path, capsys, monkeypatch):
@@ -7281,20 +7468,27 @@ def test_add_from_json_batch_of_neighbours_stores_one_target(repo, tmp_path, cap
 def test_list_name_resolves_through_the_resolver(repo, tmp_path, capsys):
     s = reading_store(tmp_path)
     _reading_add(s, "40.40")
+    _reading_add(s, "50.00")                # far from 40.45: a list that ignored --name shows it
     capsys.readouterr()
     assert run("list", "--type", "reading", "--name", "40.45", store_dir=s) == 0
-    assert "40.40" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "40.40" in out and "50.00" not in out, out
 
 
 def test_supersede_ref_hands_the_original_query_to_the_resolver(repo, tmp_path, capsys):
+    """Refs resolved before the lock, then again in it, handed the resolver
+    its own answer the second time. The resolver here answers another name,
+    so that second query differs from the typed one."""
     s = reading_store(tmp_path)
     (tmp_path / "resolve_reading.py").write_text(
         "import sys\nq = sys.stdin.readline().rstrip('\\n')\n"
-        f"open('{tmp_path.as_posix()}/seen', 'a').write(q + '\\n')\nprint(q)\n")
+        f"open('{tmp_path.as_posix()}/seen', 'a').write(q + '\\n')\n"
+        "print({'41.25': '41.00'}.get(q, q))\n")
     _reading_add(s, "40.40")
     nid = capsys.readouterr().out.strip()
+    before = (tmp_path / "seen").read_text().splitlines()
     assert run("supersede", nid, "--ref", "reading:41.25", store_dir=s) == 0
-    assert (tmp_path / "seen").read_text().splitlines()[-1] == "41.25"
+    assert (tmp_path / "seen").read_text().splitlines()[len(before):] == ["41.25"]
 
 
 def test_seed_explicit_names_resolve_and_a_sweep_runs_the_resolver_zero_times(repo, tmp_path, capsys):
@@ -7353,7 +7547,7 @@ def test_a_resolver_without_its_catalog_is_a_config_error(repo, tmp_path, capsys
     (s / "symbion.toml").write_text('[catalogs]\nt = "echo a"\n[resolvers]\nu = "head -1"\n')
     assert run("summary", store_dir=s) == 1
     err = capsys.readouterr().err
-    assert "u" in err and "[catalogs]" in err
+    assert "['u']" in err and "[catalogs]" in err, err
 
 
 def test_summary_json_names_the_store_or_null(repo, tmp_path, capsys):
@@ -7634,6 +7828,109 @@ def test_notes_keeps_each_writes_notes_until_it_runs(tmp_path):
     assert sym("notes").returncode == 1, "printed once, then cleared"
 
 
+def test_notes_keeps_the_lines_its_id_line_counts(tmp_path):
+    """The id line counts the notes above it but the `not committed` line
+    every write ends on, and `notes` printed that line too, a line the next
+    commit makes untrue: a late `notes` run replayed one per write, each
+    stale (2026-12-17). It prints the lines the id line counted."""
+    if _pipe_has_no_id():
+        pytest.skip("this platform's pipes carry no file id: the id prints first")
+    store.ensure_store(tmp_path)
+    env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "cache"), "CLAUDE_CODE_SESSION_ID": "s1"}
+
+    def sym(*argv):
+        return subprocess.run([sys.executable, "-m", "symbion", "--dir", str(tmp_path), *argv],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, env=env)
+
+    sym("add", "task", "--target", "item:a", "--body", "a1")
+    r = sym("add", "task", "--target", "item:a", "--body", "a2")
+    *above, last = r.stdout.splitlines()
+    assert "not committed" in above[-1] and last.endswith(
+        "(2 lines of notes above: `symbion notes` prints them again)"), r.stdout
+    head, *kept = sym("notes").stdout.splitlines()
+    assert head == f"notes above {last.split()[0]}:" and kept == above[:-1], kept
+
+
+def test_notes_replays_this_stores_lines_that_are_still_true(tmp_path):
+    """A late `notes` replayed open lists naming entries resolved since and an
+    undo window after later writes (2026-12-17), and `--dir X notes` replayed
+    another store's blocks (2026-12-20). It replays this store's, drops each
+    state line a later write or commit made untrue, and keeps the text lines
+    and the other store's blocks. A block from before the store line reads as
+    this store's."""
+    if _pipe_has_no_id():
+        pytest.skip("this platform's pipes carry no file id: the id prints first")
+    a, b = tmp_path / "a-notes", tmp_path / "b-notes"
+    for d in (a, b):
+        store.ensure_store(d)
+    env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "cache"), "CLAUDE_CODE_SESSION_ID": "s1"}
+
+    def sym(d, *argv):
+        return subprocess.run([sys.executable, "-m", "symbion", "--dir", str(d), *argv],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, env=env)
+
+    def wrote(r):
+        return r.stdout.splitlines()[-1].split()[0]
+
+    def task(d, item, body):         # the second on an item names the first above its id
+        return wrote(sym(d, "add", "task", "--target", f"item:{item}", "--body", body))
+
+    first, second = task(a, "x", "x1"), task(a, "x", "x2 " + "word " * 120)
+    third, fourth = task(a, "y", "y1"), task(a, "y", "y2")
+    theirs, there = task(b, "q", "q1"), task(b, "q", "q2")
+    sym(a, "resolve", first, "--body", "done")
+    out = sym(a, "notes").stdout
+    assert f"notes above {second}:" in out and "runs 602 chars" in out, out
+    assert f"note:   {first}" not in out, "its open list names an entry resolved since"
+    assert f"notes above {fourth}:\nnote: 1 open on item:y" in out and f"note:   {third}" in out, out
+    assert there not in out and theirs not in out, "the other store's"
+    out = sym(b, "notes").stdout
+    assert f"notes above {there}:\nnote: 1 open on item:q" in out and f"note:   {theirs}" in out, out
+    # The undo window holds while undo reaches the entry it names
+    pre = wrote(sym(a, "add", "prediction", "--target", "item:z", "--checked", "c", "--body", "z"))
+    sym(a, "resolve", pre, "--result", "held")
+    sym(a, "add", "note", "--target", "project:", "--body", "a later write")
+    assert "closes a prediction whole" not in sym(a, "notes").stdout
+    env["CLAUDE_CODE_SESSION_ID"] = "s2"
+    pre = wrote(sym(a, "add", "prediction", "--target", "item:w", "--checked", "c", "--body", "w"))
+    sym(a, "resolve", pre, "--result", "held")
+    assert "closes a prediction whole" in sym(a, "notes").stdout, "undo still reaches it"
+    # An options line holds while the question offers those options
+    qs = [wrote(sym(a, "add", "question", "--target", "project:", "--body", f"Which {o}?",
+                    "--option", o, "--option", "no")) for o in ("yes", "up")]
+    for q in qs:
+        sym(a, "supersede", q, "--append", "--body", "Or a third way?")
+    sym(a, "supersede", qs[0], "--option", "yes", "--option", "maybe", "--append", "--body", "Two.")
+    out = sym(a, "notes").stdout
+    assert f"question {qs[1][-10:]} still offers" in out and qs[0][-10:] not in out, out
+    # A block from before the store line: replayed as this store's
+    mark = tmp_path / "cache" / "symbion" / "gotchas" / "s2.said"
+    mark.write_text("notes above 20260101-000000-000000-abc:\nnote: an old line\n")
+    out = sym(a, "notes").stdout
+    assert out == "notes above 20260101-000000-000000-abc:\nnote: an old line\n", out
+
+
+def test_notes_prints_its_blocks_whole_when_the_truth_check_fails(tmp_path, capsys, monkeypatch):
+    """`notes` takes the kept file before it checks each line against the
+    store, so a check that raised (a held lock, an unreadable row) would end
+    the run with the notes gone: they print unfiltered instead."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
+    store.ensure_store(tmp_path / "s-notes")
+    mark = tmp_path / "cache" / "symbion" / "gotchas" / "s1.said"
+    mark.parent.mkdir(parents=True)
+    block = "notes above 20260101-000000-000000-abc:\nnote: 1 open on item:x\nnote:   x  y\n"
+    mark.write_text(f"{cli._STORE_LINE}{(tmp_path / 's-notes').resolve()}\n{block}")
+
+    def broken(*a):
+        raise RuntimeError("the store is held")
+    monkeypatch.setattr(cli, "_true_now", broken)
+    assert run("notes", store_dir=tmp_path / "s-notes") == 0
+    assert capsys.readouterr().out == block
+
+
 def test_a_write_in_one_stream_counts_the_notes_above_its_id(tmp_path):
     """One pipe takes both streams in an agent's shell, and holds stdout to the
     end, so a write's id prints below its notes: `2>&1 | tail -1` kept the id
@@ -7665,6 +7962,14 @@ def test_a_write_in_one_stream_counts_the_notes_above_its_id(tmp_path):
     *above, last = r.stdout.splitlines()
     assert r.returncode == 0 and "not committed" in above[-1], r.stdout
     assert re.fullmatch(r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}", last), r.stdout
+    if not _pipe_has_no_id():     # an unheld note, an open row on the target, is counted
+        for body in ("first", "second"):
+            r = subprocess.run([sys.executable, "-m", "symbion", "--dir", str(tmp_path), "add",
+                                "task", "--target", "item:x", "--body", body],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+        assert re.fullmatch(r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}  \(2 lines of notes above(: .*)?\)",
+                            r.stdout.splitlines()[-1]), r.stdout
     r = write("cites 999998-abd", err=subprocess.PIPE)
     assert "999998-abd" in r.stderr and re.fullmatch(r"\d{8}-\d{6}-\d{6}-[0-9a-f]{3}\n",
                                                      r.stdout), (r.stdout, r.stderr)
@@ -8307,7 +8612,7 @@ def take_store(tmp_path, monkeypatch):
     return s, api.resolve(str(s))
 
 
-def test_take_paths_reads_a_path_from_here_or_from_the_stores_root(take_store):
+def test_take_paths_reads_a_path_from_here_or_from_the_stores_root(take_store, monkeypatch):
     """`./`, `../`, `~` and absolute read from where you stand; any other name
     from the store's root. A bare name that repeats the store's folder reads
     as a path inside it, and the refusal shows that path."""
@@ -8317,6 +8622,12 @@ def test_take_paths_reads_a_path_from_here_or_from_the_stores_root(take_store):
     with pytest.raises(ValueError, match=r"^--take p-notes/docs/x\.md: no change to take in "):
         cli._take_paths(ctx, ["p-notes/docs/x.md"], _TAKE_CHANGED)
     assert cli._take_paths(ctx, ["dir/n e w.md"], ["dir/n e w.md"]) == ["dir/n e w.md"]
+    (s / "docs").mkdir(exist_ok=True)
+    monkeypatch.chdir(s / "docs")
+    assert cli._take_paths(ctx, ["../tools/t.py"], _TAKE_CHANGED) == ["tools/t.py"]
+    for k in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(k, str(s.parent))
+    assert cli._take_paths(ctx, ["~/p-notes/docs/x.md"], _TAKE_CHANGED) == ["docs/x.md"]
 
 
 def test_take_paths_refuses_outside_the_store_and_notes_jsonl(take_store):
@@ -8344,6 +8655,8 @@ def test_take_paths_expands_a_directory_and_skips_notes_jsonl(take_store):
     docs = ["docs/a.md", "docs/sub/b.md", "docs/x.md"]
     assert cli._take_paths(ctx, ["docs/"], _TAKE_CHANGED) == docs
     assert cli._take_paths(ctx, ["docs", "docs/a.md"], _TAKE_CHANGED) == docs
+    with pytest.raises(ValueError):          # a name's prefix is no directory: docs/a takes no docs/a.md
+        cli._take_paths(ctx, ["docs/a"], _TAKE_CHANGED)
     assert cli._take_paths(ctx, ["."], _TAKE_CHANGED) == \
         [p for p in _TAKE_CHANGED if p != "notes.jsonl"]
 
@@ -8561,6 +8874,8 @@ def test_take_in_the_stores_own_tree_and_beside_all_is_checked(tmp_path, capsys,
     assert run("commit", "--take", "docs/none.md", store_dir=s) == 2
     assert "no change to take" in capsys.readouterr().err
     monkeypatch.chdir(tmp_path)
+    assert run("commit", "--all", "--take", "docs/none.md", store_dir=s) == 2
+    assert "no change to take" in capsys.readouterr().err
     assert run("commit", "--all", "--take", "docs/t.md", store_dir=s) == 0
     assert "committed: 1 file: docs/t.md\n" in capsys.readouterr().out
 
@@ -9314,6 +9629,21 @@ def test_a_check_in_a_store_no_project_claims_says_whose_head_it_took(two_projec
     assert f"no project claims {scratch.resolve()}" in capsys.readouterr().err
 
 
+def test_a_refused_check_claims_no_stamp(tmp_path, monkeypatch, capsys):
+    """On an unborn branch a check is refused, and the line after the
+    refusal once said the entry was stamped with that HEAD."""
+    repo = tmp_path / "fresh"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.chdir(repo)
+    scratch = tmp_path / "scratch"
+    store.ensure_store(scratch)
+    assert run("add", "check", "--target", "project", "--checked", "c", "--result", "r",
+               store_dir=scratch) == 1
+    err = capsys.readouterr().err
+    assert "no commits yet" in err and "no project claims" not in err, err
+
+
 def test_init_with_a_foreign_store_installs_in_the_cwd_and_points_there(two_projects):
     """`--dir X init` is how a project is pointed at a store it shares, so
     init never follows the store to its owner."""
@@ -9403,7 +9733,7 @@ def test_a_pointer_to_nowhere_says_to_put_the_store_there_before_init(repo, tmp_
 @pytest.mark.parametrize("argv, code", [
     (["context", "--target", "widget:x", "--json"], 0),
     (["list", "--type", "widget"], 1),
-    (["list", "--kind", "prediction", "--json"], 0),
+    (["list", "--kind", "widget", "--json"], 0),     # a kind no default declares
     (["add", "prediction", "--target", "widget:x"], 1),
     (["arc", "create", "--name", "x", "--scope", "widget"], 1),
 ])
@@ -9515,7 +9845,7 @@ def test_summary_names_a_store_set_by_the_environment(repo, tmp_path, capsys,
     ["arc", "seed", "a", "--scope", "item", "--name", "n"],
     ["arc", "rename", "a", "b"],
     ["arc", "archive", "a"],
-    ["serve"],
+    ["serve"],      # it served an empty page, and its first add made a second store
 ], ids=lambda a: " ".join(a[:2]))
 def test_a_write_refuses_a_store_init_never_made(tmp_path, capsys, monkeypatch, argv):
     """A write created a missing store, so a renamed repo or a mistyped --dir
@@ -9570,16 +9900,6 @@ def test_the_store_refuses_a_write_the_cli_did_not_screen(tmp_path):
     api.add(ctx, {"kind": "note", "target": {"type": "project", "name": None},
                   "body": "b"}, author="t")
     assert len(store.load(fresh)) == 1, "the same write lands once init made it"
-
-
-def test_serve_on_an_absent_store_names_it_and_starts_nothing(tmp_path, capsys):
-    """`serve` with no store served an empty page, and the first add there
-    created a store beside the one the project uses (the gui spec: print the
-    init hint and exit nonzero; spec drift audit, 2026-09-25)."""
-    nowhere = tmp_path / "nowhere"
-    assert run("serve", "--no-browser", store_dir=nowhere) == 1
-    assert capsys.readouterr().err == f"symbion: no store at {nowhere}; run `symbion init`\n"
-    assert not nowhere.exists()
 
 
 def test_a_read_on_an_absent_store_keeps_its_json_shape(tmp_path, capsys):
@@ -9874,14 +10194,13 @@ def test_list_due_by_takes_rows_due_through_that_day(repo, tmp_path, capsys):
     assert "--due-by 2500-06-15" in text.splitlines()[0]
     assert want[0] not in text and want[1] in text, text
     assert run("list", "--due-by", "soon", store_dir=tmp_path) == 2
-    assert "--due-by: 'soon' is not a date: use YYYY-MM-DD" in capsys.readouterr().err
+    assert "--due-by: 'soon' is not a date: use YYYY-MM-DD or a datetime" in capsys.readouterr().err
 
 
 def test_list_due_by_takes_days_or_weeks_from_today(repo, tmp_path, capsys, monkeypatch):
     """`list --due-by 1d` was refused while `--since 70m` took a span, so a
     loop asking what was due by tomorrow computed a date first (dogfood,
-    2026-11-13). A span counts forward from today; the filter counts whole
-    days, so an hour is refused."""
+    2026-11-13). A span of days counts forward from today, whole days."""
     monkeypatch.setenv("SYMBION_NOW", "2026-01-10T10:00:00Z")    # far from any real today
     def task(name, due):
         return _add(tmp_path, capsys, "--kind", "task", "--type", "item", "--name", name,
@@ -9893,8 +10212,28 @@ def test_list_due_by_takes_days_or_weeks_from_today(repo, tmp_path, capsys, monk
                        ("1w", [today, tomorrow, in_a_week]), ("7d", [today, tomorrow, in_a_week])):
         assert run("list", "--due-by", span, "--json", store_dir=tmp_path) == 0
         assert sorted(r["id"] for r in json.loads(capsys.readouterr().out)) == sorted(want), span
-    assert run("list", "--due-by", "3h", store_dir=tmp_path) == 2
-    assert "or days or weeks from today (1d, 2w)" in capsys.readouterr().err
+    assert run("list", "--due-by", "3x", store_dir=tmp_path) == 2
+    assert "or a span from now (2h, 90m, 1d, 2w)" in capsys.readouterr().err
+
+
+def test_list_due_by_takes_an_instant_as_due_does(repo, tmp_path, capsys, monkeypatch):
+    """A loop that sets a due to the minute asked what was due in the next
+    two hours, and `--due-by` took a day only (dogfood, 2026-12-17). It
+    takes a datetime as `--due` does, and hours or minutes from now; an
+    entry is due by then when it falls past due by then, so a date counts at
+    its day's end, and past due counts."""
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T10:00:00Z")    # far from any real today
+    monkeypatch.delenv("TZ", raising=False)     # UTC: TZ set means the host's zone, and Windows has no tzset
+    def task(name, due):
+        return _add(tmp_path, capsys, "--kind", "task", "--type", "item", "--name", name,
+                    "--due", due, "--body", f"stub {name}")
+    late, soon = task("late", "2026-01-10T09:00Z"), task("soon", "2026-01-10T11:30Z")
+    later, today = task("later", "2026-01-10T12:30Z"), task("today", "2026-01-10")
+    for by, want in (("2h", [late, soon]), ("90m", [late, soon]), ("30m", [late]),
+                     ("2026-01-10T12:30Z", [late, soon, later]), ("2026-01-10T12:30", [late, soon, later]),
+                     ("2026-01-11T00:00Z", [late, soon, later, today]), ("0d", [late, soon, later, today])):
+        assert run("list", "--due-by", by, "--json", store_dir=tmp_path) == 0
+        assert sorted(r["id"] for r in json.loads(capsys.readouterr().out)) == sorted(want), by
 
 
 def test_a_due_with_an_hour_reads_in_hours_or_minutes_within_a_day(repo, tmp_path, capsys,
@@ -9937,7 +10276,7 @@ def test_supersede_sets_and_clears_due(repo, tmp_path, capsys):
 
 def test_due_on_a_kind_without_status_is_refused_by_name(tmp_path, capsys):
     assert run("add", "--kind", "note", "--type", "project", "--due", "2026-10-01",
-               store_dir=tmp_path) != 0
+               "--body", "b", store_dir=tmp_path) == 1
     assert "status bit" in capsys.readouterr().err
     assert store.load(tmp_path) == []
 
@@ -10021,14 +10360,14 @@ def test_every_flag_a_doc_names_is_one_the_parser_takes(doc, tmp_path, capsys):
         f"the scan read {len(pairs)} pairs: the pattern broke, not the docs"
     parser = cli._build_parser(frozenset(), frozenset(), frozenset(), tmp_path,
                                K.DEFAULT_KINDS)
-    helps, missing = {}, []
-    for cmd, flag in sorted(pairs):
-        if cmd not in helps:
-            with pytest.raises(SystemExit):
-                parser.parse_args([*cmd, "-h"])
-            helps[cmd] = capsys.readouterr().out
-        if flag != "--dir" and not re.search(re.escape(flag) + r"\b", helps[cmd]):
-            missing.append(f"{' '.join(cmd)} {flag}")
+
+    def verb(cmd):          # the verb's own parser: -h text also names other options' flags
+        p = parser
+        for word in cmd:
+            p = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction)).choices[word]
+        return p
+    missing = [f"{' '.join(cmd)} {flag}" for cmd, flag in sorted(pairs)
+               if flag != "--dir" and flag not in verb(cmd)._option_string_actions]
     assert missing == []
 
 
@@ -10042,8 +10381,8 @@ def test_every_link_a_doc_makes_names_a_file_and_heading_there(doc):
         return {re.sub(r"[^\w\- ]", "", m.strip().lower()).replace(" ", "-")
                 for m in re.findall(r"(?m)^#+\s+(.*)$", md.read_text(encoding="utf-8"))}
     bad = []
-    for path, frag in re.findall(r"\]\(([^)#\s:]+)(?:#([^)\s]+))?\)", doc.read_text(encoding="utf-8")):
-        to = doc.parent / path
+    for path, frag in re.findall(r"\]\(([^)#\s:]*)(?:#([^)\s]+))?\)", doc.read_text(encoding="utf-8")):
+        to = doc.parent / path if path else doc      # `(#anchor)`: this doc
         if not to.exists() or frag and to.suffix == ".md" and frag not in anchors(to):
             bad.append(f"{path}#{frag}" if frag else path)
     assert bad == []
@@ -10162,9 +10501,13 @@ def test_a_serve_on_the_store_links_ids_at_a_terminal_and_summary_names_it(tmp_p
     assert f"  symbion serve: {url}" in raw.splitlines() and "link it" not in raw, raw
 
 
-def test_a_row_on_a_file_counts_the_commits_that_changed_it_since(tmp_path, repo, capsys):
+def test_a_row_on_a_file_counts_the_commits_that_changed_it_since(tmp_path, repo, capsys,
+                                                                 monkeypatch):
     """`add` stamps the file's content, a supersede keeps that stamp (a tag
-    added later is no re-reading of the file), and the reads count from it."""
+    added later is no re-reading of the file), and the reads count from it.
+    The writes are dated before every commit: in one second, an unstamped
+    row counted no commit and read as stamped."""
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T12:00:00+00:00")
     _declare(tmp_path, '[catalogs]\nfile = "git ls-files"\n')
     (repo / "f").write_text("seen")             # the row is written over this edit
     run("add", "note", "--target", "file:f", "--body", "on f", store_dir=tmp_path)
@@ -10184,7 +10527,7 @@ def test_a_row_on_a_file_counts_the_commits_that_changed_it_since(tmp_path, repo
     _commit(tmp_path, capsys)
     run("list", "--type", "file", "--json", store_dir=tmp_path)
     nid = json.loads(capsys.readouterr().out)[0]["id"]
-    run("supersede", nid, "--add-tag", "priority", store_dir=tmp_path)
+    assert run("supersede", nid, "--add-tag", "priority", store_dir=tmp_path) == 0
     capsys.readouterr()
     assert since() == {"f": 1, "x": None}, "the revision keeps the stamp"
 
@@ -10196,10 +10539,12 @@ def test_a_row_on_a_file_counts_the_commits_that_changed_it_since(tmp_path, repo
     assert json.loads(capsys.readouterr().out)["notes"][0]["commits_since"] == 1
 
 
-def test_a_seeded_row_stamps_its_file_as_add_does(tmp_path, repo, capsys):
+def test_a_seeded_row_stamps_its_file_as_add_does(tmp_path, repo, capsys, monkeypatch):
     """`arc seed` built its rows with no stamp, so a box counted every commit
     dated after it, the one carrying its own seed-time edit included (the
-    0.3.0 review, 2026-10-05). A sweep and named seeds both stamp."""
+    0.3.0 review, 2026-10-05). A sweep and named seeds both stamp. The seed
+    is dated before the commit: in one second, an unstamped row counted 0."""
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T12:00:00+00:00")
     _declare(tmp_path, '[catalogs]\nfile = "git ls-files"\n')
     (repo / "g").write_text("g")
     _git(repo, "add", "g")
@@ -10537,7 +10882,16 @@ def test_a_resolve_that_names_no_option_says_the_question_reads_unanswered(
     assert (f"note: {ids[1][-10:]} reads unanswered: no line this resolve or another writer added "
             f"is one option's words (ship | hold). If the answer is one of them, "
             f"`symbion undo {ids[1][-10:]}`") in err, err
-    assert run("undo", ids[1][-10:], store_dir=tmp_path) == 0
+    # After another write the undo refuses, so the note names the reopen, which works (2026-12-18)
+    assert f"after another write, which undo cannot reach past, `symbion supersede {ids[1][-10:]} " \
+        f"--status open`, then resolve again" in err, err
+    run("add", "note", "--target", "project", "--body", "a later write", store_dir=tmp_path)
+    assert run("undo", ids[1][-10:], store_dir=tmp_path) == 1
+    assert run("supersede", ids[1], "--status", "open", store_dir=tmp_path) == 0
+    assert run("resolve", ids[1], "--body", "ship", store_dir=tmp_path) == 0
+    capsys.readouterr()
+    assert run("show", ids[1], store_dir=tmp_path) == 0
+    assert "    answered: ship\n" in capsys.readouterr().out
     assert run("resolve", ids[2], "--body", "neither, in prose", store_dir=tmp_path) == 0
     assert "reads unanswered" not in capsys.readouterr().err, "once a session"
     # Two options with a line each: the reason was false, and its undo looped (audit, 2026-11-28)
@@ -10776,7 +11130,7 @@ def test_a_write_under_symbion_read_only_says_so_without_a_traceback(tmp_path, c
     assert err.startswith("error: read-only") and "SYMBION_READ_ONLY" in err
 
 
-def test_json_rows_give_their_stamps_in_utc(tmp_path, capsys):
+def test_json_rows_give_their_stamps_in_utc(tmp_path, capsys, east_of_utc):
     """An adoption import keeps a row's local offset, and a row
     from before offsets were stamped has none: a consumer's string sort of
     `created_at` misordered them (2026-10-22). JSON gives each in UTC; the
@@ -10957,7 +11311,7 @@ def test_the_gotcha_list_drops_a_churn_count_its_walk_ran_out_of_time_for(repo, 
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'{"session_id": "s1"}')))
     assert run("summary", "--hook", store_dir=s) == 0
     line = (Path.home() / ".cache" / "symbion" / "gotchas" / "s1").read_text(encoding="utf-8")
-    assert "a trap" in line and "has changed" not in line, line
+    assert "a trap" in line and "since" not in line, line       # ", N commits since" is the count
     if deadline is None:
         assert cli.HOOK_HISTORY_TIMEOUT in asked
     else:
@@ -11023,13 +11377,28 @@ def _phased_arc(tmp_path, capsys, *bodies):
 def test_arc_phases_sets_and_clears(tmp_path, capsys):
     aid, (a,) = _phased_arc(tmp_path, capsys, "phase one")
     assert store.load_arcs(tmp_path)[0].phases == ("next", "later")
+    # No NAME reads: twice a call meant as a read cleared a board (2026-12-18)
+    run("arc", "move", a, "--phase", "later", store_dir=tmp_path)
+    capsys.readouterr()
     assert run("arc", "phases", aid, store_dir=tmp_path) == 0
+    cap = capsys.readouterr()
+    assert cap.out == "next 0 open, later 1 open, done 0\n" and "not committed" not in cap.err, cap
+    act = store.load_arcs(tmp_path)[0]
+    assert act.phases == ("next", "later") and act.placement[0]["phase"] == "later"
+    assert run("arc", "phases", aid, "x", "--clear", store_dir=tmp_path) == 2
+    assert "--clear takes no NAME" in capsys.readouterr().err
+    assert store.load_arcs(tmp_path)[0].phases == ("next", "later")
+    assert run("arc", "phases", aid, "--clear", store_dir=tmp_path) == 0
     cap = capsys.readouterr()
     assert cap.out.strip() == aid
     assert store.load_arcs(tmp_path)[0].phases is None
     assert run("arc", "phases", "nope", "x", store_dir=tmp_path) == 1
     assert run("arc", "phases", aid, "Done", store_dir=tmp_path) == 1
     assert "reserved" in capsys.readouterr().err
+    assert run("arc", "phases", aid, store_dir=tmp_path) == 0
+    cap = capsys.readouterr()
+    assert cap.out == "" and f"{aid} has no phases" in cap.err, cap
+    assert run("arc", "phases", "nope", store_dir=tmp_path) == 1
 
 
 def test_arc_move_takes_an_id_tail_and_prints_the_placement(tmp_path, capsys):
@@ -11041,7 +11410,7 @@ def test_arc_move_takes_an_id_tail_and_prints_the_placement(tmp_path, capsys):
     assert run("arc", "move", b, "--phase", "next", "--before", a.split("-")[-1],
                store_dir=tmp_path) == 0
     assert capsys.readouterr().out.strip() == f"{b} phase next position 1"
-    run("arc", "phases", aid, store_dir=tmp_path)
+    run("arc", "phases", aid, "--clear", store_dir=tmp_path)
     capsys.readouterr()
     assert run("arc", "move", a, "--top", store_dir=tmp_path) == 0
     assert capsys.readouterr().out.strip() == f"{a} position 1"
@@ -11060,6 +11429,25 @@ def test_arc_move_of_a_resolved_box_names_supersede(tmp_path, capsys):
 def test_arc_move_before_after_top_are_exclusive(tmp_path, capsys):
     aid, (a, b) = _phased_arc(tmp_path, capsys, "excl one", "excl two")
     assert run("arc", "move", a, "--top", "--before", b, store_dir=tmp_path) == 2
+
+
+def test_add_help_says_external_on_a_pre_registration_carries_to_its_resolve(tmp_path, capsys,
+                                                                           monkeypatch):
+    """A store held both stamp forms for one kind of bet, as nothing said
+    which a registration should carry (dogfood, 2026-12-18). `add -h` says
+    it, and the resolve does stay external, stamped with its own time."""
+    assert run("add", "-h", store_dir=tmp_path) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "On a pre-registration judged outside the repo, give it here: its resolve then " \
+        "stays external, stamped with the resolve's own time" in out, out
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T04:00:00Z")
+    pid = _add(tmp_path, capsys, "--kind", "prediction", "--type", "project", "--checked", "c",
+               "--body", "x rises", "--external")
+    monkeypatch.setenv("SYMBION_NOW", "2026-01-10T12:00:00Z")
+    assert run("resolve", pid, "--result", "held", store_dir=tmp_path) == 0
+    capsys.readouterr()
+    head = next(n for n in store.heads(store.load(tmp_path)) if n.id == pid)
+    assert head.provenance == {"external": True, "at": "2026-01-10T12:00:00+00:00"}
 
 
 def test_arc_phases_help_says_what_phases_are(tmp_path, capsys):

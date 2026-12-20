@@ -243,6 +243,7 @@ def test_a_tooltip_names_no_path_the_chart_has_it(repo, tmp_path):
     assert opts["series"][0]["name"] == "store"            # the breadcrumb's root
     fmt = opts["tooltip"][":formatter"]
     assert "treePathInfo" in fmt and "&#${c.charCodeAt(0)};" in fmt
+    assert "/[&<>\"']/g" in fmt, fmt        # every markup character, not one
 
 
 def test_the_chart_is_an_image_named_by_its_view(repo, tmp_path):
@@ -289,8 +290,10 @@ def test_colour_by_newest_entry_fades_over_three_weeks(repo, tmp_path, monkeypat
         _add(ctx, "note", "item", name)
     now = datetime.fromisoformat("2026-01-30T12:00:00+00:00")
     got = {k: d["itemStyle"]["color"]
-           for k, d in _nodes(_options(tmp_path, View(color="new"), now)[0]).items() if k != "item"}
-    assert got == {"today": Th.MAP_NEW[4], "ten": Th.MAP_NEW[1], "old": Th.MAP_EMPTY}
+           for k, d in _nodes(_options(tmp_path, View(color="new"), now)[0]).items()}
+    # the group holds all three: its colour is its newest entry's
+    assert got == {"today": Th.MAP_NEW[4], "ten": Th.MAP_NEW[1], "old": Th.MAP_EMPTY,
+                   "item": Th.MAP_NEW[4]}
 
 
 def test_colour_by_kind_takes_the_most_common(repo, tmp_path):

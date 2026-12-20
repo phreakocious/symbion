@@ -156,7 +156,8 @@ the summary below reads the local store`).
 12. `last wrap by <author>, <age>, N commits since: <first line>`, and the
     rest of that wrap's commit message below it: the previous session's
     handoff. `since the wrap:` under it names each entry the handoff cites
-    that changed after the wrap, with what changed and who changed it.
+    that changed after the wrap, with what changed and who changed it; a
+    move to a parked kind reads `parked as idea` first.
     `NEXT_SESSION.md here was last changed DATE` follows when this worktree
     holds that file and it last changed a week or more before the wrap: ask
     the user whether a tool still writes it before step 7 of `adoption.md`
@@ -235,7 +236,10 @@ note names the paths, and says the entry reads `committed as SHA` once one
 commit holds the tree as it was at the write. With an assume-unchanged or
 skip-worktree entry, a sparse checkout, a dirty submodule, a dirty file with a
 clean filter (git-lfs) or over 20 MB of changed and new files, no tree is hashed, and
-the note says the entry stays `unverifiable (dirty tree)`. In an agent
+the note says the entry stays `unverifiable (dirty tree)`. An untracked
+`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `GEMINI.md` alone, in a directory
+that holds a tracked file, leaves the tree clean; in a new directory, or beside
+any other change, it counts. In an agent
 session, it lists a target's open entries at your first add there and not again
 until the next session start. `add`, `resolve` and `supersede` say when
 the text they write runs past 500 characters: in an agent session, once until
@@ -246,9 +250,16 @@ session, also once until the next session start. A write whose text holds a
 clock time 2 to 15 minutes ahead (`~19:3xZ`, or `19:31:02 UTC` as `date -u`
 prints it, at 19:24Z) gets a note; in an agent
 session a pre-registration's add refuses instead, and the same command again
-writes it, for a planned time. A `resolve --body` on a question with options
+writes it, for a planned time. An x-minute time (`19:2xZ`) whose ten minutes hold
+the clock, or end at most ten before it, gets a note when no clock reading
+(`19:24:05Z`, `19:24Z`, `date -u`) stands within 150 characters before it or 80
+after. An `add` or `supersede` that tags a gotcha the
+hook can print, or moves its first paragraph, past 200 characters gets a note
+with the cut; in an agent session its first try refuses instead, and the same
+command again writes it. A `resolve --body` on a question with options
 whose body gives no option on a line of its own says the question reads
-unanswered and names the undo, and one where two options have lines says that
+unanswered and names the undo, or after another write a reopen and a
+resolve again, and one where two options have lines says that
 neither reads as the answer: in an agent session, once until the next
 session start. Each write
 ends with the count of entries not yet committed; an arc write with none
@@ -284,8 +295,10 @@ file id), the id prints last, and its line counts the notes
 above it, the `not committed` line aside: `20261126-160744-202532-189  (2 lines
 of notes above)`. Read them: `2>&1 | tail -1` keeps the id's line alone. In an
 agent session the line adds ``: `symbion notes` prints them again``, and
-`symbion notes` prints the notes of each write since it last ran, each under
-its id, then clears them. A
+`symbion notes` prints the notes of each write to its store since it last
+ran, each under its id, then clears them. It leaves out a line a later write
+or commit made untrue: an undo that no longer reaches its entry, an open list
+naming an entry resolved since, a question's options changed since. A
 warning, a note that the write stored or did other than what was typed, or
 that the stored entry is likely wrong, prints on that line itself, not above
 it: `20261201-120000-123456-abc  note: git does not know commit 'deadbee' here;

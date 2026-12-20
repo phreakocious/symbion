@@ -4,7 +4,7 @@ import asyncio
 import re
 import subprocess
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
 
 import pytest
@@ -81,6 +81,7 @@ async def test_the_commit_button_shows_a_hooks_refusal(user: User, ctx_with_note
     await user.open("/notes")
     user.find(marker="commit-button").click()
     await user.should_see(words, retries=40)    # the handler is async: it lands after click()
+    await asyncio.sleep(0.5)                    # 'nothing to commit' comes after a reload
     assert not user.notify.contains("nothing to commit")
 
 
@@ -170,8 +171,26 @@ async def test_a_page_has_one_h1_its_boards_h2_and_a_skip_link_first(user: User,
     for b in boards:
         assert "h2" in (b.tag, b.parent_slot.parent.tag), (b.tag, b.text)
     (skip,) = user.find(marker="skip-link").elements
+    assert skip.parent_slot.children[0] is skip, "first: before every other header control"
     (target,) = user.find(marker="skip-target").elements
     assert (skip.props["href"], target.props["id"]) == ("#sb-start", "sb-start")
+
+
+async def test_a_tab_shown_again_reads_at_once(user: User, ctx_with_notes, monkeypatch):
+    """On a page whose timer waits 5 s, a read within 1 s of the return is the
+    return's own. Alone on its page: another page's fast timer reads too."""
+    from symbion.gui import chrome
+    monkeypatch.setattr(chrome, "_GIT_EVERY", 5)
+    monkeypatch.setattr(chrome, "_HIDDEN_EVERY", 60)
+    await user.open("/")
+    reads, real = [], chrome.git_state
+    monkeypatch.setattr(chrome, "git_state", lambda *a: reads.append(1) or real(*a))
+    trigger = UserInteraction(user, {user.client.layout}, None).trigger
+    trigger("sbHidden", True)
+    await asyncio.sleep(0.2)
+    reads.clear()
+    trigger("sbHidden", False)
+    await _until(lambda: reads, seconds=1.0)
 
 
 async def test_a_hidden_tab_polls_each_minute_and_reads_on_its_return(user: User, ctx_with_notes,
@@ -201,6 +220,7 @@ async def test_a_hidden_tab_polls_each_minute_and_reads_on_its_return(user: User
     trigger("sbHidden", False)
     await _until(lambda: len(reads) >= n + 3)
     assert time.monotonic() - start < 1.0, "shown again, at its pace now"
+
 
 
 async def test_a_write_elsewhere_shows_a_reload_button(user: User, ctx_with_notes, tmp_path,
@@ -313,8 +333,9 @@ async def test_the_pages_own_moves_light_nothing(user: User, ctx_with_notes, mon
     act, ids = await _arc_board(user, ctx, monkeypatch)
     _drop(user, id=ids["one"], phase="doing", before=None)      # arcs only
     _drop(user, id=ids["two"], phase="done", before=None)       # resolves: a note too
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.3)                                    # six ticks: the reopen below re-marks it
     assert store.arc_progress(store.load(ctx.store_dir), act.id)[0] == 1
+    assert _stale(user) == []
     _drop(user, id=ids["two"], phase="todo", before=None)       # reopens and places
     await asyncio.sleep(0.4)
     assert store.arc_progress(store.load(ctx.store_dir), act.id)[0] == 0
@@ -323,6 +344,10 @@ async def test_the_pages_own_moves_light_nothing(user: User, ctx_with_notes, mon
     (box,) = [c for c in cards(user) if c._props["data-id"] == ids["three"]]
     from _cards import _emit
     _emit(user, box, "move", "phase", "doing")                  # the chip menu
+    await asyncio.sleep(0.1)
+    three = next(n for n in store.heads(store.load(ctx.store_dir)) if n.id == ids["three"])
+    assert store.box_phase(store.load_arcs(ctx.store_dir)[0], three) == "doing"
+    (box,) = [c for c in cards(user) if c._props["data-id"] == ids["three"]]   # redrawn since
     part(user, "note-resolve", card=box).click()                # the tick
     user.find(marker="arc-edit").click()                        # the form opens
     user.find(marker="arc-phases").elements.pop().set_value("todo, doing, review")
@@ -406,7 +431,10 @@ async def test_a_write_in_the_older_of_two_tabs_lights_the_newer_only(
     else:
         _emit(user, next(c for c in cards(user) if c.props["data-id"] == ids["one"]), "star")
     await _until(lambda: _stale(tab) != [])
-    await _until(lambda: _stale(user) == [])
+    # The older tab must stay dark: `_until` returned on its first poll,
+    # before that tab's own tick could light it. Six ticks of 0.05 s.
+    await asyncio.sleep(0.3)
+    assert _stale(user) == []
 
 
 @pytest.mark.parametrize("act", ["star", "resolve", "answer"])
@@ -652,20 +680,25 @@ def test_a_long_tip_names_how_many_it_left_out():
 
 
 async def test_the_push_button_shows_gits_refusal(user: User, ctx_with_notes, tmp_path,
-                                                  tmp_path_factory):
+                                                  tmp_path_factory, monkeypatch):
     _commit_with_origin(ctx_with_notes, tmp_path_factory)
     hook = tmp_path / ".git" / "hooks" / "pre-push"
     hook.write_text("#!/bin/sh\necho 'hook: push refused' >&2\nexit 1\n")
     hook.chmod(0o755)
     await user.open("/notes")
+    reloads = []        # "pushed" would come after a reload, on the next page
+    monkeypatch.setattr(user.navigate, "reload", lambda: reloads.append(1))
     user.find(marker="push-button").click()
     await user.should_see("hook: push refused", retries=40)
-    assert not user.notify.contains("pushed")
+    await asyncio.sleep(0.3)
+    assert not user.notify.contains("pushed") and reloads == []
 
 
 async def test_a_search_finds_rows_by_words_in_any_order(user: User, ctx_with_notes):
     await user.open("/notes?q=BODY%20beta")
-    await user.should_see("beta")
+    await _until(lambda: cards(user))
+    # the hit itself: the search box and the title echo "beta"
+    assert [p.text for p in parts(user, "note-snippet")] == ["beta body"]
     await user.should_not_see("alpha")
     assert _count(user).startswith("1 of 2 entries match")
 
@@ -677,6 +710,12 @@ async def test_a_search_narrows_the_filters_in_view(user: User, ctx_with_notes):
     await user.should_see("beta")          # the hit is marked: "beta <mark>body</mark>"
     await user.should_not_see("alpha")
     assert _count(user).startswith("1 of 1 entry match")
+    href = part(user, "note-kind").props["href"]        # a chip on a q page keeps the q
+    assert "q=body" in href and "tag=blue" in href, href
+    await user.open("/notes?tag=blue")                  # a typed search keeps the tag
+    user.find(marker="search").type("body").trigger("keydown.enter")
+    await _until(lambda: "body" in user.find(marker="search").elements.pop().value
+                 and _count(user).startswith("1 of 1 entry match"))
 
 
 async def test_a_pasted_id_tail_finds_its_row(user: User, ctx_with_notes):
@@ -819,7 +858,8 @@ async def test_earlier_versions_show_their_target(user: User, ctx_with_notes):
     await user.open(f"/notes?id={head.id}")
     await user.should_see("new-name")
     user.find(marker="history").click()
-    await user.should_see("old-name")
+    # the earlier card's own target: "old-name" is in the changes line too
+    await _until(lambda: any("old-name" in p.text for p in parts(user, "note-target")))
 
 
 async def test_an_earlier_version_that_holds_the_answer_names_its_pick(user: User, ctx_with_notes):
@@ -1007,8 +1047,8 @@ async def test_header_brand_names_the_project(user: User, ctx_with_notes):
 
 async def test_tags_page_lists_the_vocabulary_with_counts(user: User, ctx_with_notes):
     await user.open("/tags")
-    await user.should_see("red")
-    await user.should_see("blue")
+    # by chip: "red" is also in the sidebar's "prediction"
+    assert {e.text for e in user.find(marker="tag-chip").elements} == {"#red 1", "#blue 1"}
 
 
 async def test_object_view_surfaces_notes_that_REF_the_target(user: User, repo, tmp_path):
@@ -1041,6 +1081,8 @@ async def test_object_view_handles_a_name_with_a_slash(user: User, repo, tmp_pat
 
     await user.open("/object?type=item&name=src%2Fx.py")
     await user.should_see("slashed target")
+    (title,) = user.find(marker="page-title").elements     # /notes shows the body too
+    assert title.text == "item: src/x.py", title.text
 
 
 
@@ -1067,6 +1109,12 @@ async def test_a_recent_board_holds_young_rows_and_those_current_at_head(
             f.write(json.dumps({**old, "id": f"20200101-000000-000000-{tail}", "result": result,
                                 "provenance": {"sha": git("rev-parse", rev), "dirty": False}})
                     + "\n")
+        # young and behind: it stays for its age alone ("fresh" is current at HEAD too)
+        now = datetime.now(timezone.utc)
+        f.write(json.dumps({**old, "id": f"{now:%Y%m%d-%H%M%S}-000000-ccc", "result": "young behind",
+                            "created_at": now.isoformat(timespec="seconds"),
+                            "provenance": {"sha": git("rev-parse", "HEAD~1"), "dirty": False}})
+                + "\n")
     ctx = api.resolve(str(tmp_path))
     api.add(ctx, {"kind": "check", "target": {"type": "project", "name": None},
                   "checked": "suite", "result": "fresh"}, author="ada")
@@ -1074,6 +1122,7 @@ async def test_a_recent_board_holds_young_rows_and_those_current_at_head(
     await user.open("/")
     await user.should_see("fresh")
     await user.should_see("old current")
+    await user.should_see("young behind")
     await user.should_not_see("old behind")
     (aside,) = user.find(marker="board-aside").elements
     assert (aside.text, aside.props["href"]) == ("· 1 more", "/notes?kind=check")
@@ -1349,13 +1398,14 @@ async def test_a_draft_closed_with_esc_outlives_a_reload(user: User, ctx_with_no
     composer's draft came back empty (audit, 2026-10-28)."""
     await user.open("/")
     user.find(marker="new-note").click()
-    _the(user, "note-body").value = "half a thought #wip"
+    _the(user, "note-body").value = "half a thought"
+    _the(user, "note-tags").value = "wip"         # a tag the body does not hold, so none re-derives it
     _the(user, "note-kind-select").value = "task"
     _the(user, "note-due").value = "2026-12-01"
     _composer_closed(user)
     await _reloaded(user)
     user.find(marker="new-note").click()
-    assert _the(user, "note-body").value == "half a thought #wip"
+    assert _the(user, "note-body").value == "half a thought"
     assert (_the(user, "note-kind-select").value, _the(user, "note-due").value) == \
         ("task", "2026-12-01")
     assert _the(user, "note-tags").value == "wip"
@@ -1455,7 +1505,7 @@ async def test_only_a_question_someone_else_wrote_last_takes_answers(user: User,
     api.supersede(ctx_with_notes, closed, author="sam", status="resolved")
     await user.open("/notes")
     await user.should_see("settled")
-    await user.should_not_see(marker="answer-row")
+    await not_see(user, "answer-row")       # a card part, never an element
 
 
 async def test_someone_elses_options_on_the_persons_question_draw_no_answers(user: User,
@@ -1582,7 +1632,8 @@ def test_a_click_on_the_background_closes_the_peek():
     kept = {s.strip() for s in "".join(re.findall(r"'([^']*)'", stays[1])).split(",")}
     assert {".sb-peek", ".sb-note", "a", "button", "input", "textarea", ".q-dialog",
             ".q-menu", ".sb-palette"} <= kept, kept
-    handler = chrome._PEEK_JS.split("const sbPeekStays", 1)[1]
+    # the listener alone: its strings recur later in the script
+    handler = chrome._PEEK_JS.split("const sbPeekStays", 1)[1].split("\n});", 1)[0]
     assert "!sbPeekOpen()" in handler and "getSelection().toString()" in handler
     assert "t.closest(sbPeekStays)" in handler and ".sb-peek-close')?.click()" in handler
 
@@ -1607,7 +1658,8 @@ def test_the_pick_holds_its_place_as_the_column_changes_width():
     assert "sbColW && w !== sbColW" in watch
     assert "scrollBy({top: c.getBoundingClientRect().top - sbHeldTop" in watch
     held = js.split("function sbPickAt()", 1)[1].split("\n}", 1)[0]
-    assert "? pick : null" in held and "y < innerHeight / 2; y += 24" in held
+    assert "b.bottom > 0 && b.top < innerHeight ? pick : null" in held   # in the window, or none
+    assert "y < innerHeight / 2; y += 24" in held
     assert "elementFromPoint(m.left + m.width / 2, y)?.closest('.sb-main .sb-note')" in held
     assert re.search(r"addEventListener\('scroll', \(\) => \{\s*if \(document\.querySelector"
                      r"\('\.sb-main'\)\?\.offsetWidth === sbColW\) sbPickAt\(\);", js)
@@ -1638,6 +1690,10 @@ def test_closing_the_peek_keeps_the_page_where_it_is():
     assert "b.style.top = -(y = sbKeptY)" in lock and "scrollTo({top: y" in lock
     unload = js.split("addEventListener('beforeunload'", 1)[1].split("\n});", 1)[0]
     assert "-parseFloat(b.style.top)" in unload and "Math.round(y)" in unload
+    # whole lines, so a flipped condition around the fragments fails too
+    assert "y = b.classList.contains('q-body--prevent-scroll') ?\n    -parseFloat(b.style.top) || 0 : scrollY;" \
+        in unload
+    assert "} else if (!locked && y !== null) {" in js
 
 
 def _finds(roots, selector) -> bool:
@@ -1931,6 +1987,7 @@ async def test_arc_page_hides_the_seed_button_without_an_eligible_task(user: Use
     build_page(ctx, author="ada")
     await user.open(f"/arc?id={act.id}")
     await user.should_see("camp")
+    user.find(marker="arc-edit").click()     # user.find skips hidden elements: open the form
     with pytest.raises(AssertionError):
         user.find(marker="arc-seed")
 
@@ -2291,18 +2348,20 @@ async def test_an_object_page_leads_with_open_rows_and_clips_resolved_ones(
     """One file's page held 50 rows in full, open work buried in history
     (seen in the browser, 2026-09-27)."""
     ctx = api.resolve(str(tmp_path))
+    # the open row written first: newest-first alone would put it last
+    work = api.add(ctx, {"kind": "task", "target": {"type": "item", "name": "x"},
+                         "body": "Open work. " + "detail " * 60 + "\n\nOPEN DEEP WORDS"}, author="ada")
     done = api.add(ctx, {"kind": "bug", "target": {"type": "item", "name": "x"},
                          "body": "Old fixed bug. " + "history " * 60 + "\n\nOLD DEEP WORDS"},
                    author="ada")
     api.supersede(ctx, done.id, author="ada", status="resolved")
-    api.add(ctx, {"kind": "task", "target": {"type": "item", "name": "x"},
-                  "body": "Open work. " + "detail " * 60 + "\n\nOPEN DEEP WORDS"}, author="ada")
     build_page(ctx, author="ada")
     await user.open("/object?type=item&name=x")
     await user.should_see("OPEN DEEP WORDS")
     await user.should_not_see("OLD DEEP WORDS")
     rows = [e for e in user.find(marker="note-row").elements]
     assert len(rows) == 2
+    assert [c._props["data-id"] for c in cards(user)] == [work.id, done.id]
     # a parked idea is a shelved thought: clipped like history
     api.add(ctx, {"kind": "idea", "target": {"type": "item", "name": "x"},
                   "body": "Shelved. " + "later " * 60 + "\n\nIDEA DEEP WORDS"}, author="ada")
@@ -2667,6 +2726,10 @@ async def test_the_fonts_ship_in_the_package_and_load_from_the_gui(user: User, c
     assert FONTS_URL + "/{path:path}" in {getattr(r, "path", None) for r in app.routes}
     meta = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     assert "data/fonts/*" in meta["tool"]["setuptools"]["package-data"]["symbion"]
+    # fetched, not only named: the route serves the package's file, and a page loads it
+    r = await user.http_client.get(f"{FONTS_URL}/{files[0]}")
+    assert r.status_code == 200 and r.content == (FONTS_DIR / files[0]).read_bytes()
+    assert files[0] in (await user.http_client.get("/")).text
 
 
 # ---- the user's GUI rows of 2026-10-01 ----
@@ -2943,6 +3006,9 @@ async def test_the_keys_list_names_the_shortcuts_and_the_kinds(user: User, ctx_w
     await user.open("/")
     user.find(marker="keys").click()
     await user.should_see(marker="keys-list")
+    from symbion.gui import chrome
+    for key, what in chrome._KEYS:
+        await user.should_see(what)
     await user.should_see("!kind")
     await user.should_see("in an entry: sets its kind, one of note, decision, bug, task, "
                           "question, idea, check, measurement, prediction; its first letters do, while one kind "
@@ -3185,7 +3251,9 @@ async def test_a_file_only_the_default_branch_holds_opens_from_there(user: User,
     await user.should_see(marker="file-view", retries=40)
     (view,) = user.find(marker="file-view").elements
     assert "aws_instance" in view.props["innerHTML"]
-    await user.should_see("infra/main.tf, as on main")
+    # the dialog's title: the card chip's tip says "as on main" too
+    await _until(lambda: "infra/main.tf, as on main" in
+                 {e.text for e in user.find(kind=ui.label).elements})
 
 
 def test_the_viewer_knows_terraform_files_pygments_leaves_unnamed():
@@ -3335,11 +3403,14 @@ async def test_a_commit_shows_its_diff_and_links_its_forge(user: User, repo, tmp
     assert page.props["target"] == "_blank"
     (prs,) = user.find(marker="forge-prs").elements
     assert prs.props["href"] == f"https://github.com/o/r/pulls?q=is%3Apr+{sha}"
+    titled = lambda: sum(e.text == "add g" for e in user.find(kind=ui.label).elements)  # noqa: E731
+    before = titled()
     user.find("read the diff").click()
     await user.should_see(marker="diff-view", retries=40)
-    await user.should_see("add g")
+    # the dialog's own: the page's card already shows the subject and the sha line
+    assert titled() == before + 1
     await user.should_see("Why g exists, said below the subject.")
-    await user.should_see(f"{sha[:12]} · Ada Lovelace · ")
+    assert _newest(user, "commit-meta").text.startswith(f"{sha[:12]} · Ada Lovelace · ")
     await user.should_not_see("ada@example.com")
     assert len(user.find(marker="forge-commit").elements) == 2     # the page's, the dialog's
     await user.open("/notes")
@@ -3478,6 +3549,7 @@ async def test_a_commits_page_leads_with_its_message_and_the_entries_on_each_fil
     with user.scope(marker="commit-file"):
         await user.should_see("g.py")
         await user.should_see("1 open")
+        await user.should_see("2 entries")
     await user.open("/object?type=commit&name=abcdef1234")
     await user.should_see("not a commit in this checkout")
     await user.should_not_see("read the diff")
@@ -3595,6 +3667,8 @@ async def test_a_since_diff_from_edits_no_commit_holds_reads_the_nearest_commit(
     part(user, "note-since").click()
     await user.should_see(f"f, as of {before[:7]}, the nearest commit: the entry saw edits "
                           f"no commit holds, against the file now", retries=40)
+    diff = re.sub(r"<[^>]+>", "", _newest(user, "diff-view").content)
+    assert "two" in diff and "final" in diff, diff          # from that commit to now
 
 
 async def test_a_checks_behind_chip_opens_the_commits_and_what_they_changed(
@@ -3622,7 +3696,7 @@ async def test_a_checks_behind_chip_opens_the_commits_and_what_they_changed(
                             ran.append((name, threading.get_ident())) or real(*a, **k))
     part(user, "check-state", content="behind 1").click()
     await user.should_see(marker="commit-list", retries=40)
-    await user.should_see("after the run")
+    assert len(user.find(marker="commit-row").elements) == 1   # "after the run" is in the diff too
     assert "changed after the run" in _newest(user, "diff-view").content
     assert {n for n, _ in ran} == {"stamp_cfg", "commit_rows", "diff_text"}, ran
     assert threading.get_ident() not in {t for _, t in ran}, ran
@@ -3706,6 +3780,7 @@ async def test_typing_in_the_search_box_does_not_leave_the_page(user: User, ctx_
     """Typing filters the page in the browser; only Enter searches the store."""
     await user.open("/tags")
     user.find(marker="search").type("beta")
+    await asyncio.sleep(0.5)                # a navigation typing caused showed by then
     await user.should_not_see(marker="result-count")
     user.find(marker="search").trigger("keydown.enter")
     await user.should_see(marker="result-count", retries=40)
@@ -4011,6 +4086,12 @@ async def test_an_undo_another_write_overtook_says_why(user: User, repo, tmp_pat
     api.commit(ctx, "c", author="ada")
     await user.open("/notes")
     await user.should_not_see(marker="undo-gone")          # nothing of hers is left to undo
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")    # the level is an agent's again
+    api.add(ctx, {"kind": "note", "target": {"type": "project", "name": None},
+                  "body": "theirs again"}, author="claude")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    await user.open("/notes")
+    await user.should_not_see(marker="undo-gone")          # she has no uncommitted write
 
 
 async def test_a_store_with_repos_names_the_store_not_the_repo_the_serve_stands_in(
@@ -4479,6 +4560,9 @@ async def test_a_read_only_sidebar_names_no_other_store(user: User, repo, tmp_pa
     (records / "elsewhere.json").write_text(json.dumps(
         {"pid": os.getpid(), "url": "http://127.0.0.1:1111",
          "store": str((tmp_path / "elsewhere-notes").resolve())}))
+    build_page(api.resolve(str(tmp_path)), author="ada")
+    await user.open("/")
+    await user.should_see(marker="store-item")     # the record is read: its absence below is the rule
     monkeypatch.setenv("SYMBION_READ_ONLY", "1")
     build_page(api.resolve(str(tmp_path)), author="ada")
     await user.open("/")
@@ -4563,8 +4647,11 @@ async def test_a_map_click_lists_the_tiles_entries_and_a_link_to_all(user: User,
     open first, and past PANEL_ROWS links to a page with the same entries."""
     monkeypatch.setitem(build_page.__globals__, "PANEL_ROWS", 2)
     ctx = _map_store(tmp_path)
-    ids = [api.add(ctx, {"kind": "task", "target": {"type": "file", "name": "a.py"},
-                         "body": f"task {i}"}, author="ada").id for i in range(3)]
+    ids = []
+    for i in range(3):      # a minute apart: in one second the open one came first unsorted
+        monkeypatch.setenv("SYMBION_NOW", f"2026-01-10T12:0{i}:00+00:00")
+        ids.append(api.add(ctx, {"kind": "task", "target": {"type": "file", "name": "a.py"},
+                                 "body": f"task {i}"}, author="ada").id)
     for i in ids[1:]:
         api.supersede(ctx, i, author="ada", status="resolved")
     api.add(ctx, {"kind": "note", "target": {"type": "item", "name": "y"}, "body": "elsewhere"},

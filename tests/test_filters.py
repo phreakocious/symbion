@@ -23,11 +23,11 @@ def test_empty_values_are_dropped():
 
 
 def test_href_round_trips_through_from_params():
-    url = filters.href(tag="pri ority", kind="check")
+    url = filters.href(tag="pri & ority #1 %2", kind="check")      # what a query string must encode
     assert url.startswith("/notes?")
     from urllib.parse import parse_qs, urlparse
     q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
-    assert filters.from_params(q) == {"tag": "pri ority", "kind": "check"}
+    assert filters.from_params(q) == {"tag": "pri & ority #1 %2", "kind": "check"}
 
 
 def test_href_drops_none_so_a_chip_can_clear_a_filter():

@@ -137,6 +137,8 @@ CLI_STORE_CALLS = ALLOWED_STORE_READS | {
                                                           # and the rows each session wrote
     "_now_iso", "BadClock",                               # read: the store's clock, and
                                                           # its refusal of a bad SYMBION_NOW
+    "typed",                                              # read: an offset-less time in the
+                                                          # display zone, for --due-by
     "_pull_aside",                                        # read: a killed pull's copy, for
                                                           # the hint at an unparseable toml
     "shared",                                             # read: the store's setting, for
@@ -273,7 +275,14 @@ def test_every_gui_write_names_what_it_does_when_read_only():
             scope = parent[node]
             while not isinstance(scope, scopes):
                 scope = parent[scope]
+            # the scope's own calls: a nested function's notice guards only that function
+            own, stack = [], list(ast.iter_child_nodes(scope))
+            while stack:
+                c = stack.pop()
+                if not isinstance(c, scopes):
+                    own.append(c)
+                    stack.extend(ast.iter_child_nodes(c))
             if not any(isinstance(c, ast.Call) and getattr(c.func, "id", None) == "demo_says"
-                       for c in ast.walk(scope)):
+                       for c in own):
                 missing.append(f"{path.name}:{node.lineno} api.{node.attr}")
     assert not missing, f"no demo_says before: {missing}"

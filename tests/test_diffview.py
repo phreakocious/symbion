@@ -32,6 +32,10 @@ def test_line_numbers_follow_each_hunk():
     assert l1[1] == ("-", 2, None, "b = 2") and l1[2] == ("+", None, 2, "b = 3")
     assert l1[3] == (" ", 3, 3, "c = 3")
     assert l2[1] == ("+", None, 11, "y") and l2[2] == (" ", 11, 12, "z")
+    # old and new starting apart, counts unequal: the two hunks above start and count alike
+    (g,) = D.parse("diff --git a/y.py b/y.py\n--- a/y.py\n+++ b/y.py\n@@ -10,3 +12,4 @@\n a\n+b\n c\n d\n")
+    ((_, lines),) = g.hunks
+    assert lines[:3] == [(" ", 10, 12, "a"), ("+", None, 13, "b"), (" ", 11, 14, "c")], lines
 
 
 def test_a_deleted_line_that_reads_like_a_header_stays_in_its_hunk():
@@ -90,6 +94,7 @@ def test_a_quoted_name_reads_as_the_file_is_named():
 def test_text_before_the_first_file_and_an_empty_diff_read_as_nothing():
     assert D.parse("") == []
     assert D.parse("commit abc\n\nsubject\n") == []
+    assert D.parse("commit abc\n\n--- a note in the message\n") == []   # a header's shape, no file yet
 
 
 def test_both_modes_escape_and_mark_the_changed_words():

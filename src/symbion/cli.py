@@ -12,6 +12,7 @@ import contextlib
 import difflib
 import errno
 import functools
+import hashlib
 import io
 import ipaddress
 from importlib import metadata, resources
@@ -24,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 import time
 import tomllib
 from collections import Counter
@@ -1024,12 +1026,15 @@ def _hook_targets(n, paths) -> list:
             and (t.type in paths or "/" in t.name) and not re.search(_UNSAFE, t.name)]
 
 
+def _lead(body) -> str:
+    """A body's first paragraph, where a gotcha's trap and its fix go."""
+    return re.split(r"\n\s*\n", (body or "").strip(), maxsplit=1)[0]
+
+
 def _gotcha_len(n, lead=False) -> int:
     """A body's length as the hook line measures it: flattened, emphasis
     dropped. `lead`: its first paragraph only, where the trap and its fix go."""
-    s = n.body or ""
-    if lead:
-        s = re.split(r"\n\s*\n", s.strip(), maxsplit=1)[0]
+    s = _lead(n.body) if lead else n.body or ""
     return len(summ.clip(s, len(s) + 1))
 
 
@@ -1061,6 +1066,55 @@ def _echo_gotcha_notes(written, ctx) -> None:
         "put the trap and its fix in a first paragraph that fits, evidence below it:",
         *(f"  {n.id}  first paragraph {_gotcha_len(n, lead=True)} chars: "
           f"{summ.clip(n.body, summ.GOTCHA_CHARS)}" for n in long)]))
+
+
+def _refuse_long_gotchas(ctx, verb, rows) -> bool:
+    """In an agent session, refuse the first try of a write that leaves a
+    live gotcha's first paragraph past GOTCHA_CHARS, and say so: the note
+    after the write cost a second version each time it was taken, in session
+    after session (2026-11-26 to 12-19). The same command again writes it,
+    as a planned time is (`_first_in_session`, keyed on the store and the
+    paragraph). `rows` have a Note's tags, status, target, refs and body.
+    True when it refused."""
+    if not store.session_key():
+        return False
+    paths = _path_types(ctx.cfg)
+    long = [r for r in rows if _hook_targets(r, paths) and _gotcha_len(r, lead=True) > summ.GOTCHA_CHARS]
+    keys = [hashlib.sha256(json.dumps([str(ctx.store_dir), _lead(r.body)]).encode()).hexdigest()
+            for r in long]
+    if not [k for k in keys if _first_in_session("gotcha-lead", k, unmarked=False)]:
+        return False
+    which = ", ".join(f"{_gotcha_len(r, lead=True)} chars on {r.target.type}:{r.target.name}"
+                      for r in long)
+    print(_with_kept_body(
+        f"{verb}: nothing was written: "
+        + ("a gotcha's first paragraph runs " if len(long) == 1 else
+           f"{len(long)} gotchas' first paragraphs run ")
+        + f"{which}, and the hook shows a session its first {summ.GOTCHA_CHARS}. Put the trap "
+          f"and its fix in a first paragraph that fits, evidence below a blank line; to store "
+          f"it as it is, run the same command again"), file=sys.stderr)
+    return True
+
+
+def _gotcha_after(tip, args):
+    """The tags, status and body a supersede leaves, as the store's supersede
+    builds them, for `_refuse_long_gotchas`; None unless it is a gotcha."""
+    tags = args.tags if args.tags is not None else \
+        sorted((set(tip.tags) | set(args.add_tags)) - set(args.rm_tags))
+    if "gotcha" not in tags:
+        return None
+    body = tip.body or ""
+    if args.body is not None and args.prepend:
+        body = store.appended(args.body, body) if body else args.body
+    elif args.body is not None and args.append:
+        body = store.appended(body, args.body)
+    elif args.body is not None:
+        body = args.body
+    for old, new in args.replace or ():
+        if body.count(old) == 1:
+            body = body.replace(old, new)
+    return SimpleNamespace(tags=tags, status=args.status or tip.status, target=tip.target,
+                           refs=tip.refs, body=body)
 
 
 _TEXT_CHARS = 500
@@ -1097,6 +1151,8 @@ def _name_unpicked(store_dir, note) -> None:
     showed no pick until a `show` (2026-11-21). Once per agent session, as a
     free-text answer may be meant. Only the resolving version counts the
     asker's lines (summary.picked), so the fix is an undo, not an append.
+    After another write the undo refuses, and a supersede by the asker adds
+    no pick: a reopen, then a resolve, does (2026-12-18).
     Two options each on a line of their own read unanswered too, where an
     undo cannot help (audit, 2026-11-28)."""
     found = summ.picks(note, {n.id: n for n in store.load(store_dir)}) if note.options else []
@@ -1109,7 +1165,9 @@ def _name_unpicked(store_dir, note) -> None:
     catalog.warn(f"{note.id[-10:]} reads unanswered: no line this resolve or another writer added "
                  f"is one option's words ({summ.options_line(note.options)}). If the answer is one of "
                  f"them, `symbion undo {note.id[-10:]}` and resolve again with it on a line of its own; "
-                 f"a free-text answer stays as written")
+                 f"after another write, which undo cannot reach past, `symbion supersede "
+                 f"{note.id[-10:]} --status open`, then resolve again. A free-text answer stays as "
+                 f"written")
 
 
 def _text_added(old: str, new: str) -> int:
@@ -1149,8 +1207,9 @@ class _IdsLast:
     # ponytail: Windows and OpenBSD give a pipe no file id, so _one_stream is
     # never true there and the id stays bare."""
 
-    def __init__(self):
+    def __init__(self, store_dir=None):
         self.out, self.err, self.buf = sys.stdout, sys.stderr, io.StringIO()
+        self.store_dir = store_dir               # whose `notes` replays this write's
         self.lines = self.routine = 0
         self.ok = False
         self.warnings: list[str] = []
@@ -1187,14 +1246,18 @@ class _IdsLast:
                               *([f"{len(self.news)} new from others: "
                                  f"{', '.join(self.news[:_NEWS_CAP])}{more}"] if self.news else [])])
             again = f": `symbion notes` prints {'it' if notes == 1 else 'them'} again" \
-                if notes > 0 and _save_said(text.splitlines()[-1], "".join(self.said)) else ""
+                if notes > 0 and _save_said(text.splitlines()[-1], "".join(self.said),
+                                            self.store_dir) else ""
             text = text[:-1] + (f"  {said}" if said else "") + \
                 (f"  ({summ._count(notes, 'line')} of notes above{again})" if notes > 0 else "") \
                 + "\n"
         self.out.write(text)
 
 
-def _save_said(ids: str, text: str) -> bool:
+_STORE_LINE = "\x1fstore "          # heads a kept block with its store's path; never printed
+
+
+def _save_said(ids: str, text: str, store_dir=None) -> bool:
     """Keep a write's notes for `symbion notes`, under `ids`, its id line: a
     `2>&1 | tail -1` dropped them, and a write cannot run again without a twin
     (2026-11-26). Each write's add to the last's: a write in a row replaced
@@ -1205,16 +1268,20 @@ def _save_said(ids: str, text: str) -> bool:
     try:
         mark.parent.mkdir(parents=True, exist_ok=True)
         with mark.open("a", encoding="utf-8") as f:      # one write: parallel writes append whole
-            f.write(f"notes above {ids}:\n{text}")
+            f.write((f"{_STORE_LINE}{store_dir}\n" if store_dir else "")
+                    + f"notes above {ids}:\n{text}")
         return True
     except OSError:
         return False
 
 
-def _said() -> int:
-    """`notes`: what this agent session's writes printed above their ids
-    since it last ran, each under its id; then it holds none."""
-    mark, text = _session_mark("said"), ""
+def _said(ctx) -> int:
+    """`notes`: what this agent session's writes to this store printed above
+    their ids since it last ran, each under its id; then it holds none of
+    them. `--dir X notes` replayed every store's (2026-12-20): another
+    store's blocks stay kept for its own `notes`. A block from before the
+    store line read as this store's."""
+    store_dir, mark, text = ctx.store_dir, _session_mark("said"), ""
     if mark is not None:
         taken = mark.with_name(f"{mark.name}.{os.getpid()}")
         try:
@@ -1223,12 +1290,89 @@ def _said() -> int:
             taken.unlink()
         except OSError:
             pass
-    if not text:
-        print("notes: nothing kept since the last `symbion notes`: a write in an agent session "
-              "keeps its notes when its id line counts lines of notes above it", file=sys.stderr)
+    blocks, cur = [], None
+    for line in text.splitlines(keepends=True):
+        if line.startswith(_STORE_LINE):
+            blocks.append(cur := [line[len(_STORE_LINE):].rstrip("\n"), []])
+            continue
+        if cur is None or line.startswith("notes above ") and cur[1]:
+            blocks.append(cur := [None, []])
+        cur[1].append(line)
+    mine = [b[1] for b in blocks if b[0] in (None, str(store_dir))]
+    if others := "".join(f"{_STORE_LINE}{b[0]}\n" + "".join(b[1]) for b in blocks
+                         if b[0] not in (None, str(store_dir))):
+        with contextlib.suppress(OSError), mark.open("a", encoding="utf-8") as f:
+            f.write(others)
+    try:
+        kept = _true_now(mine, ctx)
+    except Exception:            # the file is taken: a failed check must not cost its notes
+        kept = mine
+    out = "".join("".join(b) for b in kept if len(b) > 1)
+    if not out:
+        print("notes: nothing kept since the last `symbion notes`"
+              + (", or nothing kept is still true" if mine else "")
+              + ": a write in an agent session keeps its notes when its id line counts lines "
+                "of notes above it", file=sys.stderr)
         return 1
-    sys.stdout.write(text)
+    sys.stdout.write(out)
     return 0
+
+
+# The notes a later write or commit can make untrue, read back from their text.
+_UNDO_SAID = re.compile(r"To stamp a commit: `[^`]*` takes this write back until another write or "
+                        r"a store commit; then commit, re-run and write again\. Once undo refuses, a "
+                        r"clean re-run is a new entry\.")
+_OPTIONS_SAID = re.compile(r"note: question (\S+) still offers the user the options set ")
+
+
+def _true_now(blocks, ctx) -> list:
+    """`blocks`, each a write's kept lines, with each state line dropped that
+    a later write or commit made untrue: a late `notes` replayed open lists
+    naming entries resolved since and an undo window after commits
+    (2026-12-17). An undo window holds while undo still
+    reaches the entry it names, an open list while each entry it names is
+    open, an options line while the question offers those options. The text
+    lines (length, lead, clock) stay true and stay."""
+    if not blocks or not store.exists(ctx.store_dir):
+        return blocks
+    heads = {n.id: n for n in store.heads(store.load(ctx.store_dir))}
+
+    def head(tail):
+        return next((h for i, h in heads.items() if i.endswith(tail)), None)
+
+    def reaches(line):
+        n = (m := re.search(r"undo (\S+)`", line)) and head(m.group(1))
+        try:
+            api.undo(ctx, n.id, author=None, apply=False)
+            return True
+        except (AttributeError, store.UndoRefused, OSError):
+            return False
+    out = []
+    for lines in blocks:
+        kept, j = [], 0
+        while j < len(lines):
+            line = lines[j]
+            j += 1
+            if line.startswith("note: resolve --result closes a ") and not reaches(line):
+                continue
+            if _UNDO_SAID.search(line) and not reaches(line):
+                line = _UNDO_SAID.sub("A clean re-run is a new entry.", line)
+            if re.match(r"note: \d+ open on ", line):
+                rows = []
+                while j < len(lines) and lines[j].startswith("note:   "):
+                    rows.append(lines[j])
+                    j += 1
+                ids = [m.group(1) for r in rows if (m := re.match(r"note:   (\S+)  ", r))]
+                if any(i in heads and store.read_status(heads[i]) != "open" for i in ids):
+                    continue
+                kept += [line, *rows]
+                continue
+            if (m := _OPTIONS_SAID.match(line)) and (q := head(m.group(1))) and \
+                    f": {summ.options_line(q.options or ())}. If your text" not in line:
+                continue
+            kept.append(line)
+        out.append(kept)
+    return out
 
 
 def _gui(store_dir):
@@ -1474,6 +1618,7 @@ One flag covers the file and the pipe: '-' is stdin, as it is for
     argparse.FileType would do the '-' handling, but it is deprecated as of
     3.14 ("open files after parsing") and opens eagerly at parse time, which
     would create the file handle even for a run that errors before using it."""
+    _resolve_verdict_files(args)
     if getattr(args, "body_file", None) is None:   # list, resolve, tags, ...
         return
     flag = getattr(args, "body_flag", "--body-file")
@@ -1497,6 +1642,29 @@ One flag covers the file and the pipe: '-' is stdin, as it is for
                 if args.cmd == "supersede" and not adds else "")
         raise SystemExit(f"{args.cmd}: {flag} {args.body_file}: read nothing but whitespace, so "
                          f"nothing was written; check the file or the command feeding it{hint}")
+
+
+def _resolve_verdict_files(args) -> None:
+    """--result-file and --checked-file into args.result and args.checked, as
+    --body-file goes into args.body: an apostrophe in a verdict had no safe
+    quoting, and the shell changed verdicts' text (2026-11-26 to 12-19).
+    One stdin per call: a second `-` would read nothing."""
+    files = {f: getattr(args, f"{f}_file", None) for f in ("body", "result", "checked")}
+    if len(dash := [f for f, v in files.items() if v == "-"]) > 1:
+        raise SystemExit(f"{args.cmd}: " + " and ".join(f"--{f}-file" for f in dash)
+                         + " both read stdin ('-'), which one call reads once: give all but "
+                           "one a file, and nothing was written")
+    for f in ("result", "checked"):
+        if (path := files[f]) is None:
+            continue
+        try:
+            text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        except OSError as e:
+            raise SystemExit(f"{args.cmd}: --{f}-file: {e}")
+        if not text.strip():
+            raise SystemExit(f"{args.cmd}: --{f}-file {path}: read nothing but whitespace, so "
+                             f"nothing was written; check the file or the command feeding it")
+        setattr(args, f, text.rstrip())
 
 
 _read_stdin = None      # the args whose --body-file - this run read
@@ -1805,7 +1973,8 @@ class _Parser(argparse.ArgumentParser):
             # (`--ref item:a b`) filled the optional KIND, and the list of
             # kinds sent its author to the wrong place (dogfood, 2026-09-29).
             message = (f"{stray[1]!r} was read as KIND because it stands alone: "
-                       'a value with spaces needs quotes: --target "item:a b"')
+                       'a value with spaces needs quotes: '
+                       f'{self._split_from(stray[1]) or "--target"} "item:a b"')
         bare = re.fullmatch(r"argument (\S+): expected one argument", message)
         if bare:
             action = self._option_string_actions.get(bare[1].split("/")[0])
@@ -1865,11 +2034,7 @@ class _Parser(argparse.ArgumentParser):
                 # supersede's --append or --prepend, modes read as taking the
                 # text (fresh agents, 2026-10-14), they are that text.
                 mode = next((f"--{m} " for m in ("append", "prepend") if getattr(ns, m, False)), "")
-                # The flag whose value came before the stray word, where a
-                # verb has both: `supersede --ref item:login page`.
-                at = self._argv.index(bare[0])
-                took = self._argv[at - 2] if at >= 2 else None
-                flag = took if took in ("--target", "--ref", "--add-ref") else \
+                flag = self._split_from(bare[0]) or \
                     next((f for f in ("--target", "--ref") if f in self._option_string_actions), None)
                 # A body that came is not the stray words (dogfood, 2026-10-15).
                 came = getattr(ns, "body", None) or getattr(ns, "body_file", None)
@@ -1963,6 +2128,13 @@ class _Parser(argparse.ArgumentParser):
         except ValueError as e:
             gaps.append(str(e))
         return gaps
+
+    def _split_from(self, word):
+        """The flag whose value came before a stray WORD, where a verb has
+        both: `--ref item:login page`. None when no such flag did."""
+        at = self._argv.index(word)
+        took = self._argv[at - 2] if at >= 2 else None
+        return took if took in ("--target", "--ref", "--add-ref") else None
 
     def _measure_hint(self, words):
         """`--measure a=1 b=2` leaves `b=2` over: a second pair, not an
@@ -2188,17 +2360,26 @@ def _since(v):
 
 
 def _due_by(v):
-    """(as typed, date) for `list --due-by`: a date, or days or weeks from
-    today (`1d`, `2w`). The filter counts whole days, so no hours."""
-    if m := re.fullmatch(r"(\d+)([dw])", v.strip()):
-        days = int(m[1]) * (7 if m[2] == "w" else 1)
-        return v, store.now_shown().date() + timedelta(days=days)
+    """(as typed, cutoff) for `list --due-by`: a date, or days or weeks from
+    today (`1d`, `2w`); or an instant, a datetime as `--due` takes one, or
+    hours or minutes from now (`2h`, `90m`). A loop that sets a due to the
+    minute asked what was due in the next two hours, and filtered `--json`
+    itself (dogfood, 2026-12-17)."""
+    s = v.strip()
+    if m := re.fullmatch(r"(\d+)([mhdw])", s):
+        if m[2] in "dw":
+            return v, store.now_shown().date() + timedelta(days=int(m[1]) * (7 if m[2] == "w" else 1))
+        return v, store.now_shown() + timedelta(**{"minutes" if m[2] == "m" else "hours": int(m[1])})
     try:
-        return v, date.fromisoformat(v.strip())
+        return v, date.fromisoformat(s)
+    except ValueError:
+        pass
+    try:
+        return v, store.typed(datetime.fromisoformat(s))
     except ValueError:
         raise argparse.ArgumentTypeError(
-            f"{v!r} is not a date: use YYYY-MM-DD, or days or weeks from today (1d, 2w)"
-        ) from None
+            f"{v!r} is not a date: use YYYY-MM-DD or a datetime as --due takes one "
+            f"(2026-10-01T22:30Z), or a span from now (2h, 90m, 1d, 2w)") from None
 
 
 def _kind_choice(kinds, store_dir):
@@ -2320,8 +2501,12 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                          "with backticks, $ or several paragraphs, which a shell "
                          "rewrites inside a quoted --body")
     a.add_argument("--status", default=None, choices=sorted(store.STATUSES))
-    a.add_argument("--checked", default=None, help="check: what was checked")
-    a.add_argument("--result", default=None, help="check: verdict")
+    for name, says in (("checked", "check: what was checked"), ("result", "check: verdict")):
+        g = a.add_mutually_exclusive_group()
+        g.add_argument(f"--{name}", default=None, help=says)
+        g.add_argument(f"--{name}-file", dest=f"{name}_file", default=None, metavar="PATH",
+                       help=f"read --{name} from PATH ('-' for stdin): for text with an "
+                            "apostrophe, a backtick or a $, which no shell quoting keeps whole")
     a.add_argument("--measure", dest="measures", action="append", default=[],
                    metavar="KEY=VALUE",
                    help="a number or a string under `measurements` (repeatable), which "
@@ -2335,7 +2520,9 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
     a.add_argument("--external", action="store_true", default=None,
                    help="verdict kinds: what was checked is outside this repo (DNS, a "
                         "host, a live db), so the entry is stamped with when it ran, not "
-                        "HEAD, and lists its age instead of behind N or a dirty tree")
+                        "HEAD, and lists its age instead of behind N or a dirty tree. On a "
+                        "pre-registration judged outside the repo, give it here: its resolve "
+                        "then stays external, stamped with the resolve's own time")
     a.add_argument("--arc-id", "--arc", dest="arc_id", default=None, metavar="ID",
                    help="file the entry under this arc, a step of its checklist")
     a.add_argument("--due", default=None, metavar="DATE",
@@ -2388,8 +2575,10 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                          "prints at no session start")
     li.add_argument("--due-by", default=None, metavar="DATE", type=_due_by,
                     help="only entries due on or before DATE, past due included; "
-                         "DATE is YYYY-MM-DD, or days or weeks from today (1d, 2w); "
-                         "with --status open, what is still owed by then")
+                         "DATE is YYYY-MM-DD or days or weeks from today (1d, 2w), due "
+                         "through that day, or a datetime as --due takes one or hours or "
+                         "minutes from now (2h, 90m), due by then; with --status open, what "
+                         "is still owed by then")
     li.add_argument("--since", default=None, metavar="WHEN", type=_since,
                     help="only entries written since WHEN: 30m, 2h, 3d, 1w, a date or an "
                          "ISO datetime, UTC unless TZ is set, or `wrap`: this agent "
@@ -2458,8 +2647,12 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                     metavar="TYPE:NAME",
                     help="add a ref, e.g. the commit that closed it (repeatable); the "
                          "inherited refs stay")
-    rs.add_argument("--result", default=None, help="the verdict; required on a "
+    rr = rs.add_mutually_exclusive_group()
+    rr.add_argument("--result", default=None, help="the verdict; required on a "
                     "status+verdict kind (a pre-registration)")
+    rr.add_argument("--result-file", dest="result_file", default=None, metavar="PATH",
+                    help="read --result from PATH ('-' for stdin): for text with an "
+                         "apostrophe, a backtick or a $, which no shell quoting keeps whole")
     rs.add_argument("--external", action="store_true",
                     help="a pre-registration judged outside the repo (a host, a live "
                          "database): stamp the resolve with its time, not HEAD")
@@ -2497,10 +2690,13 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                     help="move the entry to a kind with the same verdict bit; --kind idea "
                          "parks a task, --kind note drops a bug's status and due date, and "
                          "--kind task opens a note")
-    sp.add_argument("--checked", default=None,
-                    help="check: correct what was checked")
-    sp.add_argument("--result", default=None,
-                    help="check: correct the verdict")
+    for name, says in (("checked", "check: correct what was checked"),
+                       ("result", "check: correct the verdict")):
+        g = sp.add_mutually_exclusive_group()
+        g.add_argument(f"--{name}", default=None, help=says)
+        g.add_argument(f"--{name}-file", dest=f"{name}_file", default=None, metavar="PATH",
+                       help=f"read --{name} from PATH ('-' for stdin): for text with an "
+                            "apostrophe, a backtick or a $, which no shell quoting keeps whole")
     sp.add_argument("--measure", dest="measures", action="append", default=[],
                     metavar="KEY=VALUE", help=_MEASURE_MERGE_HELP)
     sp.add_argument("--rm-measure", dest="rm_measures", action="append", default=[],
@@ -2717,9 +2913,12 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
 
     says = ("set the columns of an arc's board, left to right; each open box sits in one "
             "(arc move); done is reserved")
-    aph = asub.add_parser("phases", help=says, description=says + ". No NAME clears them")
+    aph = asub.add_parser("phases", help=says, description=says + ". No NAME prints them, "
+                          "with each column's open boxes")
     aph.add_argument("id")
     aph.add_argument("names", nargs="*", metavar="NAME")
+    aph.add_argument("--clear", action="store_true",
+                     help="clear the phases; the boxes keep their order in one column")
     aph.add_argument("--author", default=None, help=_AUTHOR_HELP)
 
     says = "place an open box: in a phase, at the top, or before or after another box"
@@ -3078,14 +3277,22 @@ def _name_future_times(*rows) -> None:
     rows share one note per clock minute, where each row's printed its own
     (2026-12-01)."""
     ahead: dict[str, list[str]] = {}
+    typed: dict[str, list[str]] = {}
     for texts, stamp in rows:
         now = store.written_at(None, stamp).astimezone(timezone.utc)
         ahead.setdefault(f"{now:%H:%M}", []).extend(_future_times(texts, now))
+        typed.setdefault(f"{now:%H:%M}", []).extend(_typed_now_times(texts, now))
     for clock, toks in ahead.items():
         if toks := list(dict.fromkeys(toks)):
             catalog.warn(f"{', '.join(toks)} {'is' if len(toks) == 1 else 'are'} later than this "
                          f"write's clock, {clock}Z: a time meant as now is wrong (`date -u`); a "
-                         f"planned one is fine")
+                         f"planned one is fine. This note reads times 2 to 15 minutes ahead only")
+    for clock, toks in typed.items():
+        if toks := list(dict.fromkeys(toks)):
+            catalog.warn(f"{', '.join(toks)} {'is a time' if len(toks) == 1 else 'are times'} "
+                         f"typed as now, near this write's clock, {clock}Z, with no clock reading "
+                         f"beside: the entry's stamp already says when it was written, and a time "
+                         f"you name is the one `date -u` printed, in full")
 
 
 # A date up to three plain words after a time dates it, '09:12Z (the 03-04
@@ -3126,6 +3333,44 @@ def _future_times(texts, now) -> list[str]:
             if 2 <= (t - now).total_seconds() / 60 < 16:
                 ahead.append(m.group(0).strip())
     return list(dict.fromkeys(ahead))
+
+
+# A clock reading: a full HH:MMZ or HH:MM:SS, or `date -u` named. The replay
+# that drew `_typed_now_times` read 150 characters before a time and 80 after
+# (2026-12-20).
+_READING = re.compile(r"\b[0-2]\d:[0-5]\d(?::[0-5]\d)?Z|\b[0-2]\d:[0-5]\d:[0-5]\d\b|date -u")
+
+
+def _typed_now_times(texts, now) -> list[str]:
+    """The x-minute times in `texts` (`04:0xZ`) whose ten minutes hold `now`
+    or end at most ten before it, with no clock reading beside them: a time
+    typed as now from memory. Hourly loops typed them where their own rules
+    forbid it, and caught each only on a reread (2026-12-08 to 12-20); the
+    future note misses them, as they are not ahead. A time after `not`, and
+    one beside a reading, a rounded copy of it, stay quiet."""
+    out = []
+    for text in texts:
+        for m in _CLOCK.finditer(text or ""):
+            y, mo, d, hh, m1, m2, mo2, d2 = m.groups()
+            if m2 != "x" or re.search(r"\bnot\s*$", text[max(0, m.start() - 8):m.start()]):
+                continue
+            if not (mo or mo2) and (near := _NEAR_DATE.match(text, m.end())):
+                mo2, d2 = near.groups()
+            mo, d = (mo, d) if mo else (mo2, d2)
+            try:
+                day = now.date().replace(year=int(y or now.year), month=int(mo), day=int(d)) \
+                    if mo else now.date()
+            except ValueError:
+                continue
+            t = datetime(day.year, day.month, day.day, int(hh), int(m1) * 10, tzinfo=timezone.utc)
+            if not mo and t > now + timedelta(hours=12):
+                t -= timedelta(days=1)          # `23:5xZ` typed at 00:03Z
+            if not -20 < (t - now).total_seconds() / 60 <= 0:
+                continue
+            near = text[max(0, m.start() - 150):m.start()] + " " + text[m.end():m.end() + 80]
+            if not _READING.search(near):
+                out.append(m.group(0).strip())
+    return list(dict.fromkeys(out))
 
 
 _GUESS_CAP = 20
@@ -4202,7 +4447,7 @@ def _dispatch(args, ctx) -> int:
     if args.cmd == "serve" and args.list:
         return _serve_list()
     if args.cmd == "notes":                      # the session cache holds them, not the store
-        return _said()
+        return _said(ctx)
     if args.cmd == "skill":                      # the plugin loads it before a store exists
         return _skill_file(args.name) if args.name else _skill(ctx, args.path, args.unreadable)
 
@@ -4321,7 +4566,14 @@ def _dispatch(args, ctx) -> int:
                 f"add: nothing was written: {', '.join(fresh)} "
                 f"{'is' if len(fresh) == 1 else 'are'} later than the clock, {now:%H:%M}Z, and a "
                 f"pre-registration's text cannot change after the write. A time meant as now is "
-                f"wrong (`date -u`); a planned one: run the same command again"), file=sys.stderr)
+                f"wrong (`date -u`); a planned one: run the same command again. The check reads "
+                f"times 2 to 15 minutes ahead only"), file=sys.stderr)
+            return 1
+        if _refuse_long_gotchas(ctx, "add", [SimpleNamespace(
+                tags=f.get("tags") or (), status=f.get("status"),
+                target=store.Target(f["target"]["type"], f["target"].get("name")),
+                refs=[store.Target(r["type"], r.get("name")) for r in f.get("refs") or ()],
+                body=f.get("body")) for f in fields]):
             return 1
         try:
             written = api.add_fields(ctx, fields)
@@ -4752,6 +5004,13 @@ def _dispatch(args, ctx) -> int:
             print("supersede: --tag replaces the tags, so --add-tag and --rm-tag beside it "
                   "would be dropped; nothing was written. Use --tag alone, or the other two",
                   file=sys.stderr)
+            return 1
+        # Only a write that tags a gotcha or moves its lead: an append below
+        # a long one keeps the note after the write.
+        # ponytail: the tip's target and refs, not a new --target or --ref.
+        if tip is not None and (after := _gotcha_after(tip, args)) \
+                and ("gotcha" not in tip.tags or _lead(after.body).rstrip() != _lead(tip.body).rstrip()) \
+                and _refuse_long_gotchas(ctx, "supersede", [after]):
             return 1
         if args.tags is not None:                      # --tag: replace
             fields["tags"] = args.tags
@@ -5286,6 +5545,25 @@ def _dispatch_arc(args, ctx) -> int:
         return 0
 
     if args.acmd == "phases":
+        # No NAME cleared the board, and twice a call meant to read it lost
+        # every placement (2026-12-18): it reads, and the clear is --clear.
+        if args.clear and args.names:
+            print("arc phases: --clear takes no NAME; give the names alone to set them",
+                  file=sys.stderr)
+            return 2
+        if not args.clear and not args.names:
+            act = next((a for a in store.load_arcs(store_dir) if a.id == args.id), None)
+            if act is None:
+                _no_arc(store_dir, args.id)
+                return 1
+            if not act.phases:
+                print(f"note: {args.id} has no phases; `symbion arc phases {args.id} NAME...` "
+                      f"sets them", file=sys.stderr)
+                return 0
+            cols = store.arc_board(store.load(store_dir), act)
+            print(", ".join(f"{ph} {sum(store.read_status(n) == 'open' for n in rows)} open"
+                            for ph, rows in cols[:-1]) + f", {cols[-1][0]} {len(cols[-1][1])}")
+            return 0
         try:
             _, dropped = api.set_phases(ctx, args.id, args.names, author=_resolved_author(args))
         except KeyError:
@@ -5736,7 +6014,7 @@ def _main(argv) -> int:
         ids = args.cmd in ("add", "resolve", "supersede") \
             or args.cmd == "arc" and args.acmd == "seed" and not args.dry_run
         if ids and sys.stdout is not None and not sys.stdout.isatty() and _one_stream():
-            held = _IdsLast()
+            held = _IdsLast(ctx.store_dir)
         for line in said:                        # once it ran: a refusal says its own
             if _first_in_session("alt", line):
                 catalog.warn(line)
@@ -5766,7 +6044,8 @@ def _main(argv) -> int:
             if ctx.followed_owner and ctx.consulted:
                 print(f"symbion: {ctx.store_dir} belongs to {ctx.cfg.work_root}; catalogs "
                       f"and check state resolve there, not in {os.getcwd()}", file=sys.stderr)
-            elif ("stamp" in ctx.consulted and ctx.tree_default not in (None, ctx.store_dir)
+            elif ("stamp" in ctx.consulted and args.wrote
+                  and ctx.tree_default not in (None, ctx.store_dir)
                   and not getattr(ctx.cfg, "repos", None)):
                 # Named, and no project claims it: a check written from
                 # another repo took that repo's HEAD, silently (a trial,
@@ -5781,14 +6060,15 @@ def _main(argv) -> int:
         row_write = args.cmd in ("add", "resolve", "supersede") or \
             args.cmd == "arc" and args.acmd == "seed" and bool(args.wrote)
         write = row_write or args.cmd == "rename" or args.cmd == "arc" and (
-            args.acmd in ("create", "rename", "archive", "unarchive", "describe",
-                         "phases", "move")
+            args.acmd in ("create", "rename", "archive", "unarchive", "describe", "move")
+            or args.acmd == "phases" and bool(args.names or args.clear)
             or args.acmd == "reconcile" and (args.apply or args.resolve_stale))
         if rc == 0 and write:
-            lines = held.lines if held else 0
+            lines, said_at = (held.lines, len(held.said)) if held else (0, 0)
             _say_pending(ctx)
-            if held:                             # every write ends on it: no note
+            if held:                             # every write ends on it: no note, none kept
                 held.routine += held.lines - lines
+                del held.said[said_at:]          # `notes` would replay it after a commit
         if rc == 0 and row_write:
             _say_news(ctx, args.wrote)
             _relist_gotchas(ctx, args.wrote)
