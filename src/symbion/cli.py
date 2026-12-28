@@ -6107,6 +6107,17 @@ def _complete() -> None:
     def choices(values):
         return lambda **_: values
 
+    def paths(prefix, **_):
+        """The files and folders beside what is typed. argcomplete's FilesCompleter
+        asks `bash`, which on Windows can be WSL's launcher with no Linux behind
+        it, and then it offers nothing (2026-12-28)."""
+        folder = prefix.removesuffix(os.path.basename(prefix))
+        try:
+            with os.scandir(os.path.expanduser(folder) or ".") as found:
+                return [folder + e.name + ("/" if e.is_dir() else "") for e in found]
+        except OSError:                          # no such folder, or an unreadable one
+            return []
+
     def attach(p):
         for a in p._actions:
             if isinstance(a, argparse._SubParsersAction):
@@ -6117,7 +6128,7 @@ def _complete() -> None:
                                else rows(only_open=p.prog == "symbion resolve"))
             elif a.dest == "arc_id":
                 a.completer = arcs
-            elif a.dest in ("tag", "tags", "add_tags", "rm_tags"):
+            elif a.dest in ("tag", "tags", "add_tags", "rm_tags", "only_tags", "not_tags"):
                 a.completer = tags
             elif a.dest in ("target", "refs"):
                 a.completer = targets
@@ -6128,7 +6139,7 @@ def _complete() -> None:
             elif a.dest == "dir":
                 a.completer = argcomplete.DirectoriesCompleter()
             elif a.dest == "from_json" or a.dest.endswith("_file"):
-                a.completer = argcomplete.FilesCompleter()
+                a.completer = paths
             elif getattr(a.type, "choices", None):
                 a.completer = choices(a.type.choices)
     attach(parser)

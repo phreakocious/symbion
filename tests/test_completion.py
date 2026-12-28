@@ -11,7 +11,7 @@ from symbion import cli, store
 SYMBION = str(Path(sysconfig.get_path("scripts")) / "symbion")
 
 
-def tab(line, cwd):
+def tab(line, cwd, **extra):
     """{completion: description} for a TAB press at the end of `line`, as
     zsh asks for it: the shell runs `symbion` bare with the line in the
     environment, and argcomplete answers `value:description` per line. A
@@ -21,7 +21,7 @@ def tab(line, cwd):
     env = {**os.environ, "_ARGCOMPLETE": "1", "_ARGCOMPLETE_SHELL": "zsh",
            "_ARGCOMPLETE_SUPPRESS_SPACE": "1", "_ARGCOMPLETE_IFS": "\n",
            "COMP_LINE": line, "COMP_POINT": str(len(line)),
-           "_ARGCOMPLETE_STDOUT_FILENAME": out}
+           "_ARGCOMPLETE_STDOUT_FILENAME": out, **extra}
     try:
         r = subprocess.run([SYMBION], cwd=cwd, env=env, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
@@ -91,6 +91,9 @@ def test_tags_complete_with_their_counts(tmp_path):
         _main(d, "add", "note", "--target", "item:x", "--body", "n",
               *(a for t in tags for a in ("--tag", t)))
     assert tab(f"symbion --dir {d.as_posix()} list --tag ", tmp_path) == {"ux": "2 entries", "cli": "1 entry"}
+    for flag in ("--tag", "--not-tag"):
+        assert tab(f"symbion --dir {d.as_posix()} commit {flag} ", tmp_path) == \
+            tab(f"symbion --dir {d.as_posix()} list --tag ", tmp_path), flag
 
 
 def test_dir_on_the_line_names_the_store_for_arcs(tmp_path):
@@ -107,3 +110,22 @@ def test_a_flag_that_reads_a_file_completes_paths(tmp_path):
     for verb in ("add check --body-file", "add check --checked-file", "resolve x --result-file",
                  "supersede x --append-file", "supersede x --prepend-file"):
         assert "verdict.md" in tab(f"symbion --dir {d.as_posix()} {verb} ver", tmp_path), verb
+
+
+def test_paths_complete_without_a_working_bash(tmp_path):
+    """argcomplete's own file completer asks `bash`, and an answer of nothing is
+    all it gives when that fails. On Windows `bash` can be WSL's launcher with no
+    Linux behind it, where TAB gave no path (windows-latest, 2026-12-28)."""
+    d = _store(tmp_path)
+    (tmp_path / "sub").mkdir()
+    for f in ("verdict.md", "sub/very.md", ".hidden.md"):
+        (tmp_path / f).write_text("x")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "bash").write_text("#!/bin/sh\nexit 1\n")
+    (fake / "bash").chmod(0o755)
+    path = f"{fake}{os.pathsep}{os.environ['PATH']}"
+    for typed, want in (("ver", {"verdict.md"}), ("sub", {"sub/"}), ("sub/v", {"sub/very.md"}),
+                        ("./ver", {"./verdict.md"}), (".h", {".hidden.md"}), ("none/x", set())):
+        got = tab(f"symbion --dir {d.as_posix()} add check --body-file {typed}", tmp_path, PATH=path)
+        assert set(got) == want, typed
