@@ -695,17 +695,37 @@ def test_the_subject_readers_take_any_commit_text(repo):
     assert gitref.oneline(cfg, "HEAD", 2) == [f"{s[:7]} {want[s]}" for s in (top, mid)]
 
 
-def test_a_signature_shown_by_config_reaches_no_stamp_and_no_lookup(repo, tmp_path):
-    """With log.showSignature, git prints `No signature` and the like on
-    stdout before a signed commit's format line: a stamp stored it as its
-    author date, and the walk raised."""
+def _sign_and_show(repo, key):
+    """Commits in `repo` can be signed with `-S`, and git shows a signature
+    wherever it is not told otherwise."""
     if not shutil.which("ssh-keygen"):
         pytest.skip("ssh-keygen signs the commit")
-    key = tmp_path / "k"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
     for k, v in (("gpg.format", "ssh"), ("user.signingkey", f"{key}.pub"),
                  ("log.showSignature", "true")):
         _run(repo, "config", k, v)
+
+
+def test_a_signature_shown_by_config_is_no_file_and_no_commit(repo, tmp_path):
+    """The two reads that took a signature's line as data: `commit` said it
+    took `1 file: No signature\\ndocs/a.md`, and the walk behind each entry's
+    `commits since` split it as a commit's header (2026-12-25)."""
+    _sign_and_show(repo, tmp_path / "k")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "a.md").write_text("x\n")
+    _run(repo, "add", "docs")
+    _run(repo, "commit", "-q", "-S", "-m", "a file")
+    assert gitref.committed(repo) == "committed: 1 file: docs/a.md"
+    sha = _run(repo, "rev-parse", "HEAD")
+    hist, _ = gitref._file_history(Config(project_root=repo), ["docs/a.md"], sha)
+    assert [c[0] for c in hist["docs/a.md"]] == [sha]
+
+
+def test_a_signature_shown_by_config_reaches_no_stamp_and_no_lookup(repo, tmp_path):
+    """With log.showSignature, git prints `No signature` and the like on
+    stdout before a signed commit's format line: a stamp stored it as its
+    author date, and the walk raised."""
+    _sign_and_show(repo, tmp_path / "k")
     _run(repo, "commit", "-q", "-S", "--allow-empty", "-m", "signed")
     cfg = Config(project_root=repo)
     stamp = gitref.provenance_stamp(cfg, K.DEFAULT_KINDS["check"])

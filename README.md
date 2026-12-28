@@ -157,8 +157,7 @@ says what the plugin's update runs.
 - [Reference](https://github.com/phreakocious/symbion/blob/main/docs/reference.md):
   kinds and arcs, catalogs, conventions, where things live, and development.
 - [SKILL.md](https://github.com/phreakocious/symbion/blob/main/src/symbion/data/skill/SKILL.md):
-  what the agent reads, with a table of the common commands. `symbion VERB -h`
-  lists every flag of a verb.
+  what the agent reads. `symbion VERB -h` lists every flag of a verb.
 - [Design](https://github.com/phreakocious/symbion/blob/main/docs/superpowers/specs/2026-09-04-symbion-design.md):
   why symbion is built as it is.
 

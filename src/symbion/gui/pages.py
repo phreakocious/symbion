@@ -2,6 +2,7 @@
 snapshot, so a page is stale only in the browser and any navigation fixes it."""
 from __future__ import annotations
 
+import html
 import os
 from collections import Counter
 from contextlib import nullcontext
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import Request
 from fastapi.exception_handlers import http_exception_handler
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from nicegui import Client, app, ui
 from starlette.exceptions import HTTPException
 
@@ -360,6 +361,15 @@ def _error_pages(ctx, author: str) -> None:
                 and not request.scope.get("nicegui_page_path")
                 and isinstance(exc, HTTPException)):
             return await http_exception_handler(request, exc)
+        if S.read_only():
+            # The page below builds the whole shell on the one event loop: a
+            # scanner's wrong paths held visitors up for minutes (2026-11-21).
+            return HTMLResponse(
+                '<!doctype html><html lang="en"><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width"><title>No such page</title>'
+                "<style>:root{color-scheme:dark;font-family:sans-serif}</style>"
+                f"<p>nothing is served at {html.escape(request.url.path)}</p>"
+                '<p><a href="/">back to the notebook</a></p></html>', 404)
         with Client(ui.page(""), request=request) as client:
             body(404, f"nothing is served at {request.url.path}")
         return client.build_response(request, 404)

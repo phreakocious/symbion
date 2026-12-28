@@ -731,6 +731,13 @@ def fields_from_row(ctx: Ctx, row: dict, author: str) -> dict:
         raise ValueError(f"kind {row['kind']!r} needs --checked: it is a pre-registration, "
                          f"so --checked names the run that will judge it, and only its add "
                          f"can set it")
+    # It read as a verdict that says nothing (dogfood, 2026-12-22). Only the
+    # add: a stored one still takes every edit.
+    if (spec.verdict and not spec.status and (row.get("checked") or "").strip()
+            and not store.has_result(row.get("result")) and not row.get("measurements")):
+        raise ValueError(f"kind {row['kind']!r} needs --result or --measure beside --checked: "
+                         f"the entry says what ran and not what it found. A run not finished "
+                         f"yet is a task until it ends")
     later = bool(ctx.cfg.repos) and spec.verdict and not external
     return dict(
         kind=row["kind"],
@@ -1158,16 +1165,15 @@ def reopen_and_place(ctx: Ctx, entry_id: str, *, phase=None, before=None, after=
                                   after=after, top=top, author=author)
 
 
-def own_rows(ctx: Ctx, author: str | None = None):
+def own_rows(ctx: Ctx, author: str | None = None, only=None):
     """keep() for the CLI's `commit`: this session's pending rows (store.own_rows);
     with `author` (`commit --author`), that author's rows no agent session wrote
     as well. In their place, a session that ran the summary's `--author NAME
-    now` after its own writes left them, named as another session's (2026-11-23)."""
+    now` after its own writes left them, named as another session's (2026-11-23).
+    `only`, entry ids (`commit --id` and `--tag`), narrows either to those."""
     mine = store.own_rows(ctx.store_dir, author_default(ctx.store_dir))
-    if author:
-        theirs = store.own_rows(ctx.store_dir, author, sessionless=True)
-        return lambda r: mine(r) or theirs(r)
-    return mine
+    theirs = store.own_rows(ctx.store_dir, author, sessionless=True) if author else lambda r: False
+    return lambda r: (only is None or r.get("id") in only) and (mine(r) or theirs(r))
 
 
 def undo(ctx: Ctx, note_id: str | None, *, author: str, apply: bool = True) -> dict:
@@ -1191,8 +1197,13 @@ def elsewhere(ctx: Ctx) -> bool:
     neither that project nor the store. A commit from there takes no file but
     the new docs its rows name and the paths `--take` names: a dogfood row's
     commit from another project took two files a session of the store's own
-    had changed, and its push shipped them (2026-10-31)."""
-    return ctx.followed_owner and not Path.cwd().resolve().is_relative_to(ctx.store_dir)
+    had changed, and its push shipped them (2026-10-31). A store with [repos]
+    has no one owner to follow: it is another's where the cwd is in no repo it
+    lists and no `.symbion` there names it (2026-12-20). A store no project
+    claims is never another's."""
+    outside = ctx.followed_owner or (bool(ctx.cfg.repos) and ctx.cfg.here is None
+                                     and ctx.tree_default != ctx.store_dir)
+    return outside and not Path.cwd().resolve().is_relative_to(ctx.store_dir)
 
 
 def _doc_paths(ctx: Ctx, rows) -> list[str]:
@@ -1215,7 +1226,7 @@ def docs_named(ctx: Ctx, keep) -> list[str]:
 
 def commit(ctx: Ctx, message: str, *, author: str | None = None,
            everyone: bool = False, wrap: bool = False, as_author: str | None = None,
-           take=()) -> bool:
+           take=(), only=None) -> bool:
     """A commit is not off this disk until a push, and a bare `git push`
     needs an upstream: set it here when the store has an origin, so the
     push hint the CLI prints works on the first try. With `author` (the
@@ -1227,11 +1238,18 @@ def commit(ctx: Ctx, message: str, *, author: str | None = None,
     edit to a tracked file goes in only when named, as symbion cannot tell
     who made it. The GUI's commit takes no `take`. `as_author`
     (`commit --author`) takes that author's rows no agent session wrote as well
-    as the caller's. `wrap` marks the caller's session's end: the message is the
+    as the caller's. `only`, entry ids (`commit --id` and `--tag`), narrows the
+    caller's rows to those, and the files to the new docs they name and `take`:
+    subagents share their lead's session, so its commit of one batch took the
+    next one's half-written rows and docs (2026-12-21). An empty `only` takes no
+    row (`commit --files-only`).
+    # ponytail: arcs.jsonl still goes in whole; stage it by line, as
+    # _stage_kept does the rows, if a batch's ticks must wait too.
+    `wrap` marks the caller's session's end: the message is the
     next session's handoff."""
     keep = (None if everyone else (lambda r: r.get("author") == author) if author
-            else own_rows(ctx, as_author))
-    named = bool(author) or (not everyone and elsewhere(ctx))
+            else own_rows(ctx, as_author, only))
+    named = bool(author) or (not everyone and (only is not None or elsewhere(ctx)))
     docs = docs_named(ctx, keep) if named else []
     ok = store.commit(ctx.store_dir, message, ctx.cfg, keep=keep, files=not named,
                       wrap=(author or author_default(ctx.store_dir)) if wrap else None,
@@ -1307,7 +1325,7 @@ def _merged_since(ctx: Ctx, p: Pulled) -> None:
     p.old_client = ctx.cfg.git_name in gitref._git(
         s, "log", "--no-show-signature", "--format=%an", new).stdout.split("\n")
     p.brought = [r["id"] for r in store.added_rows(gitref._git(
-        s, "diff", "-U0", "--no-renames", p.old_head, "HEAD", "--", store.NOTES_FILE).stdout)
+        s, "diff", *store.PATCH, "--no-renames", p.old_head, "HEAD", "--", store.NOTES_FILE).stdout)
         if r.get("id")]
 
 

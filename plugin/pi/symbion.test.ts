@@ -80,7 +80,8 @@ test("the setup preface keeps a CLAUDE.md that Pi reads", () => {
   // Pi reads the first of AGENTS.md and CLAUDE.md in a directory: a new AGENTS.md
   // beside a CLAUDE.md hides it from every later session.
   assert.match(SETUP_PREFACE, /CLAUDE\.md/);
-  assert.match(SETUP_PREFACE, /AGENTS\.md only when neither/);
+  assert.match(SETUP_PREFACE, /first of AGENTS\.override\.md, AGENTS\.md and CLAUDE\.md/);
+  assert.match(SETUP_PREFACE, /AGENTS\.md only when none/);
 });
 
 test("a command typed mid-run queues its prompt as a follow-up", async () => {

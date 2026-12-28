@@ -29,9 +29,11 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
 2. **Sources.** A project's open threads and lessons sit wherever its
    sessions left them, and each project leaves them somewhere new. A
    bootstrap sweeps for all of them. Places they have been:
-   - gitignored scratch (`TODO.md`, `IDEAS.md`, `NEXT_SESSION.md`,
-     `.superpowers/`), often the only copy;
-   - tracked docs (`AGENTS.md`, `CLAUDE.md`, `NOTES.md`, `docs/audits/`);
+   - untracked or gitignored scratch (`TODO.md`, `IDEAS.md`, `NEXT_SESSION.md`,
+     `.superpowers/`), often the only copy: `git ls-files --others --directory`
+     lists both, and dependency and build folders, which hold none;
+   - tracked docs (`TODO.md`, `AGENTS.md`, `CLAUDE.md`, `NOTES.md`,
+     `docs/audits/`): `git ls-files` lists them;
    - Claude Code memory;
    - retros and handoffs;
    - another store on the machine, where a session elsewhere wrote about this
@@ -44,7 +46,12 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
    sweep below, under every name. Claude Code names a memory folder by its
    path with each character that is not a letter or a digit as `-`, so a
    name's folder is `ls -d ~/.claude/projects/*-"$(printf %s NAME | tr -c
-   'A-Za-z0-9' -)"` (`my_app.v2` is `*-my-app-v2`).
+   'A-Za-z0-9' -)"` (`my_app.v2` is `*-my-app-v2`). The glob also matches
+   another project whose path ends in that name: `grep -h -m1 -o
+   '"cwd":"[^"]*"' FOLDER/*.jsonl | sort -u` gives the paths a folder's sessions
+   ran in, and one that is not this project's, now or earlier, is left out. A
+   `memory` folder can be a symlink into another project's: `ls -ld` shows it,
+   and `find` counts its files only with `-L`.
 
    Several of these sit outside the repo. A sandbox that reads only the
    workspace (Antigravity's auto mode) refuses them, and zsh reports a glob
@@ -52,17 +59,19 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
    reads outside the sandbox (in agy, with `BypassSandbox`).
 
    What a source is decides what it gives. The only copy migrates, and step 7
-   retires it. A tracked file gets a pointer, never a copy. Memory gives what
-   no tracked file says. A retro or a handoff gives its open items, and any
+   retires it. A tracked doc gets a pointer, never a copy, but a tracked TODO
+   file is a list: its open items migrate, and step 7 retires it. Memory gives
+   what no tracked file says. A retro or a handoff gives its open items, and any
    lesson that names a file and that no tracked file states. An agent
    instruction file that is gitignored, or whose every change the user
    reviews (a hook gates it, or the user said so), is the user's: its
    candidate rules go in as one arc, one `question` per rule.
 
    Two sweeps found sources nothing else did. The first covers the stores on
-   the machine (`../*-notes`, and any a `.symbion` file names), for the
-   project's name and the names it goes by (a host, a domain). Each line names
-   what it counted; a zero means only that the pattern matched nothing.
+   the machine (`../*-notes`, and any a `.symbion` file names: `find ..
+   -maxdepth 2 -name .symbion` lists those files), for the project's name and
+   the names it goes by (a host, a domain). Each line names what it counted; a
+   zero means only that the pattern matched nothing.
 
    ```bash
    for s in ../*-notes; do
@@ -72,7 +81,8 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
    done
    ```
 
-   The bootstrap reads each store that answers non-zero without `--json`. An
+   The bootstrap reads each store that answers non-zero without `--json`, and,
+   even at zero, each file under a store's `docs/` that a note above its line names. An
    entry there that names this project comes over, with that entry as its
    source; one that only shares a file name with this repo stays where it is. The
    second lists the sibling paths tracked files name, absolute and relative,
@@ -116,7 +126,8 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
    `anomaly` (a reading nobody can explain yet, resolved by the explanation;
    `status`); `measurement` began the same way, in several stores, before it
    became a default. A kind adds only a name and its description: the bits are
-   all symbion acts on. The name pays when someone filters by it (`list
+   all symbion acts on, but for `question`, the one kind that takes `--option`.
+   The name pays when someone filters by it (`list
    --kind`), or when it gives a class its own place at session start, which
    deals one open entry of each kind in turn. A topic is a tag, not a kind.
    `[kinds]` replaces the defaults, so a new kind goes in beside the defaults
@@ -175,7 +186,8 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
    `catalogs.md` has the rules for catalogs, resolvers and renames.
 
 6. **The candidate table.** A bootstrap shows the user a table of the
-   candidates (kind, target, one line, source) and waits for their go. An
+   candidates (kind, target, one line, source), step 7's `decision` among
+   them, and waits for their go. An
    autonomous run with no user to ask writes, and puts the table in its final
    report. The bootstrap writes the entries as one `add --from-json -` (`add -h`
    lists the keys), and symbion writes none unless every line passes. Once
@@ -216,7 +228,10 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
      entry. Auto-memory stays on. A memory dir copied when this repo was carved
      from another holds that project's files too, and a pair may have drifted:
      the bootstrap compares each pair with `cmp`, archives the superset, and
-     lists only the subset copies for deletion.
+     lists only the subset copies for deletion. A memory dir that is a symlink
+     into another project's is one copy that both load: what goes from it goes
+     from both, so each file and `MEMORY.md` line there is the user's call, with
+     both projects named.
    - **Entries in another store.** Each entry that moved gets `symbion --dir <store>
      resolve <id> --body "moved: <new id>"`, then `symbion --dir <store>
      commit`. A plain entry has no status: it takes `supersede <id> --add-tag
@@ -226,14 +241,19 @@ another) share one store that lists them under `[repos]` (`catalogs.md`).
    **The deletes are the user's to run.** An agent's own `rm` over migrated
    sources can be refused as irreversible, an `echo rm` dry run included, and
    one refusal forbids the delete by every other route. So the bootstrap runs
-   `symbion commit` first: it names any path under `archive/` that git ignored,
-   and the `git add -f` that takes it. Then it makes two checks for each copy:
+   `symbion commit` first: it names any path under `archive/` that a copied
+   tree's own `.gitignore` hides, and the `git add -f` that takes it. The store's
+   `.gitignore` leaves `__pycache__/` and `.DS_Store` out unnamed, so the counts
+   below differ by those. Then it makes two checks for each copy:
    `cmp` against its archived twin says the copy is faithful, and `git -C
    <store> ls-tree -r --name-only HEAD archive/<src> | wc -l` against `find
    <src> -type f | wc -l` says the commit holds it. `cmp` alone passes on a
    copy git ignored, and `git ls-files` on one staged and never committed. The
    bootstrap ends the step on the list and one line to run, `rm -r -- <paths>`,
-   with the word that the copies are archived and committed.
+   with the word that the copies are archived and committed. Where the list
+   holds tracked files, edited ones too, a second line commits their deletion in
+   the project:
+   `git commit -m "<files> moved to the symbion store" -- <tracked paths>`.
 
    Last, it writes at least one `check --external` on the migration: what the
    check covers is the store, not the repo.

@@ -1045,7 +1045,7 @@ def undo_words(u: dict) -> str:
     return (" and ".join(bits) or "a write") + (f" by {', '.join(by)}" if by else "")
 
 
-def ensure_store(store) -> bool:
+def ensure_store(store, init: bool = False) -> bool:
     """Create the store dir + both empty files + docs/ + `git init` if absent.
     Idempotent. Returns True iff it had to bootstrap anything. `init` is the
     one caller that may create; writes go through require_store. docs/ holds
@@ -1071,7 +1071,7 @@ def ensure_store(store) -> bool:
             said = (r.stderr + r.stdout).strip() or f"exit {r.returncode}, no output"
             raise RuntimeError(f"git init failed in {store}; git said:\n{said}")
         created = True
-    missing = missing_ignores(store)
+    missing = missing_ignores(store, init)
     if missing:
         # Append, never rewrite: a repo adopted as the store keeps its own lines.
         ignore = store / ".gitignore"
@@ -1083,14 +1083,20 @@ def ensure_store(store) -> bool:
     return created
 
 
-def missing_ignores(store) -> list:
+def missing_ignores(store, init: bool = False) -> list:
     """The lines a store's `.gitignore` needs and lacks: the lock and a write's
-    temp files, which `commit`'s `git add -A` would otherwise take."""
+    temp files, which `commit`'s `git add -A` would otherwise take. A new file
+    and `init` get what Python and Finder leave beside a doc too: a script run
+    from docs/ put its `__pycache__/` in a commit (2026-12-17, 2026-12-25). A
+    write never adds those to a file that is there: in a shared store, two
+    clones that each add them refuse the next pull."""
     # shortcut: exact lines; a broader pattern that covers one still gets it appended.
     ignore = Path(store) / ".gitignore"
     have = ignore.read_text(encoding="utf-8", errors="replace").splitlines() \
         if ignore.exists() else []
-    return [ln for ln in (LOCK_FILE, ".tmp.*") if ln not in (h.strip() for h in have)]
+    lines = (LOCK_FILE, ".tmp.*",
+             *(("__pycache__/", ".DS_Store") if init or not ignore.exists() else ()))
+    return [ln for ln in lines if ln not in (h.strip() for h in have)]
 
 
 # ---- notes I/O ----
@@ -2224,6 +2230,11 @@ def _diff_rows(diff: str) -> dict[str, list[dict]]:
     return rows
 
 
+# The flags of a porcelain diff that _diff_rows reads: the user's own diff tool
+# or colour changes its lines, and every row in it was lost (2026-12-27).
+PATCH = ("-U0", "--no-color", "--no-ext-diff")
+
+
 def added_rows(diff: str) -> list[dict]:
     """The rows a notes.jsonl diff adds, an in-place rewrite included. A
     version an edit kept is not one: it is a removed line under a new id."""
@@ -2331,6 +2342,27 @@ def pending_rows(store) -> list[dict]:
     return added_rows(_notes_diff(store))
 
 
+def committed_versions(store) -> dict[str, dict]:
+    """Each pending row's id -> the last commit's version of its entry; a new
+    entry has none. An edit keeps the entry's id and saves the old text under
+    a new one, so by id alone a saved version reads as a new entry (dogfood,
+    2026-12-22): its chain is walked back to a line HEAD holds."""
+    rows = _diff_rows(_notes_diff(store))
+    held = {r.get("id"): r for r in rows["-"]}
+    saved = {_sans_id(r): r for r in rows["-"]}
+    by_id = {r["id"]: r for r in rows["+"] if r.get("id")}
+    out = {}
+    for i in by_id:
+        at, seen = i, set()
+        while at in by_id and at not in seen:      # a hand edit can make a cycle
+            seen.add(at)
+            if was := held.get(at) or saved.get(_sans_id(by_id[at])):
+                out[i] = was
+                break
+            at = by_id[at].get("supersedes")
+    return out
+
+
 def lost_rows(store) -> list[dict]:
     """HEAD's lines gone from notes.jsonl that no pending row keeps
     (removed_rows): only `commit --all` takes their removal."""
@@ -2424,7 +2456,7 @@ def commit(store, message: str, cfg, keep=None, files: bool = False,
                 # A commit once named another agent's rows as its own work
                 # (2026-10-02), and `--all` still takes them. The trailer
                 # says whose they are.
-                diff = subprocess.run([*git, "diff", "--cached", "-U0", "--", NOTES_FILE],
+                diff = subprocess.run([*git, "diff", "--cached", *PATCH, "--", NOTES_FILE],
                                       capture_output=True, text=True, encoding="utf-8").stdout
                 rows = rows_by_author(added_rows(diff))
                 arcs = arcs_by_writer(store, staged=True)

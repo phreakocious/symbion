@@ -1001,3 +1001,34 @@ def test_a_history_timeout_is_the_whole_calls_not_each_repos(ws, sym, monkeypatc
     asked.clear()
     gitref.changed_since(ctx.cfg, _heads(ws), timeout=1.0)
     assert len(asked) == 2 and asked[1] <= 1.0 - 0.35, asked
+
+
+@pytest.mark.parametrize("at, takes", [
+    ("other", False), (".", False),              # a repo [repos] lacks, and no repo
+    ("tf-app", True), ("bare", True),            # listed, with a pointer and without
+    ("pointed", True), ("work-notes", True)])    # its .symbion names the store; the store
+def test_a_commit_from_outside_a_stores_repos_leaves_its_files(at, takes, ws, sym):
+    """A store with [repos] has no one owner to follow, so a commit with --dir
+    from a repo it does not list read as the store's own, and took another
+    session's half-done edits (2026-12-20)."""
+    s = ws / "work-notes"
+    for name in ("other", "bare", "pointed"):
+        _commit(_repo(ws / name, "f.txt"))
+    (ws / "pointed" / ".symbion").write_text("../work-notes\n")
+    (s / "symbion.toml").write_text(TOML + 'bare = "../bare"\n')
+    (s / "docs").mkdir(exist_ok=True)
+    (s / "docs" / "theirs.md").write_text("v1\n")
+    named = ("--dir", str(s))
+    assert sym(*named, "add", "note", "--target", "item:x", "--body", "base")[0] == 0
+    assert sym(*named, "commit", "--all")[0] == 0
+    (s / "docs" / "theirs.md").write_text("v2, half written\n")
+    (s / "docs" / "mine.md").write_text("detail\n")
+    assert sym(*named, "add", "note", "--target", "item:x", "--body", "from here",
+               "--ref", "doc:mine.md", at=at)[0] == 0
+    would = sym(*named, "commit", "--dry-run", at=at)[1]
+    assert ("  left  docs/theirs.md\n" in would) is not takes, would
+    rc, out, err = sym(*named, "commit", at=at)
+    assert rc == 0, err
+    assert ("left uncommitted" in out) is not takes, out
+    assert _git(s, "show", "--name-only", "--format=", "HEAD").split() == [
+        "docs/mine.md", *(["docs/theirs.md"] if takes else []), "notes.jsonl"]

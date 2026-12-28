@@ -123,6 +123,13 @@ the summary below reads the local store`).
    no one until it comes due, and a parked entry waits on no one. No block
    below repeats them; elsewhere, such
    as in what a write prints, a line starts `waits on you`.
+   `symbion summary --waiting` prints this block alone, whole, then each closed
+   entry you raised or closed where someone else has the newest word, back to
+   this session's start (`1 closed entry has someone else's newest word`), or
+   `nothing waits on you`. An entry leaves that list when you write on it: a
+   closed one takes `supersede ID --append`. A note, a decision or a parked idea
+   the user wrote is not in it. Run by a person, it lists the open questions,
+   and their own open entries, that someone else wrote last.
 4. The due block: each open entry past due or due within 7 days, and each
    parked one from its due date on (`overdue 2d`, `due in 3d`). Within a
    day of a due with an hour, it counts hours or minutes (`due in 3h`,
@@ -134,7 +141,7 @@ the summary below reads the local store`).
 7. `closed by <author>`: an entry you raised or closed that someone else then
    resolved, or wrote to the body of, since your newest write.
 8. Open entries someone else raised and you answered last, and parked ones
-   whose newest version someone else wrote, that no block above printed: 3, then `+N more
+   whose newest version someone else wrote, that no other block prints: 3, then `+N more
    from others (--full)`.
 9. The open entries outside arcs, newest first, dealt one kind at a time so
    no kind crowds out the rest: pre-registrations first, up to 10, then 8
@@ -146,7 +153,9 @@ the summary below reads the local store`).
     restarts its count. Left out:
     an entry with a due date, a parked entry, a pre-registration, a starred
     entry, one waiting on you, an arc's box, and one an open question cites,
-    until the question closes.
+    until the question closes. With none to list, `symbion summary` says so
+    (`untouched for 5 or more active days: none`) and counts those an open
+    question holds; the session-start text says nothing.
     Once the user's first task is done, or at the wrap, the line asks for a
     check of each one listed: one that is done or a twin is resolved, and the
     rest go to the user in one plan, with the ways out it names, added to an
@@ -231,7 +240,9 @@ previous commit, whichever came later.
 `add` also prints a `note:` line on stderr for the open entries already on its
 target, an id in the body that matches no entry, a catalog name stored as
 typed, a verdict entry with no `--checked` or stamped on a dirty tree (a
-pre-registration's add refuses the first and skips the second). The dirty-tree
+pre-registration's add refuses the first and skips the second). An `add` on a
+kind with the verdict bit and no status bit (`check`, `measurement`) that has
+`--checked` and neither `--result` nor `--measure` is refused. The dirty-tree
 note names the paths, and says the entry reads `committed as SHA` once one
 commit holds the tree as it was at the write. With an assume-unchanged or
 skip-worktree entry, a sparse checkout, a dirty submodule, a dirty file with a
@@ -253,10 +264,13 @@ session a pre-registration's add refuses instead, and the same command again
 writes it, for a planned time. An x-minute time (`19:2xZ`) whose ten minutes hold
 the clock, or end at most ten before it, gets a note when no clock reading
 (`19:24:05Z`, `19:24Z`, `date -u`) stands within 150 characters before it or 80
-after. An `add` or `supersede` that tags a gotcha the
-hook can print, or moves its first paragraph, past 200 characters gets a note
-with the cut; in an agent session its first try refuses instead, and the same
-command again writes it. A `resolve --body` on a question with options
+after. An `add` or `supersede` that puts a gotcha before the hook with a first
+paragraph past 200 characters (the tag, a path in `--ref` or `--target`, a
+reopen), or moves that paragraph past them, gets a note with the cut; in an agent
+session its first try refuses instead and quotes the words past the cut, and the
+same command again writes it. The hook prints no resolved gotcha, and the write
+that leaves one, a resolve or a tag on a resolved entry, says so. In Claude Code, a subagent whose type starts with `blind` gets no
+gotchas: give a reviewer who must not see earlier verdicts such a type. A `resolve --body` on a question with options
 whose body gives no option on a line of its own says the question reads
 unanswered and names the undo, or after another write a reopen and a
 resolve again, and one where two options have lines says that
@@ -283,7 +297,9 @@ give every ref); in a shared store, the plain line of an entry the other side ra
 a terminal and print them as written on a pipe; a plain `list` page and
 `summary` flatten each to one clipped line. Under `list --grep`, an entry whose
 match no printed line shows prints the line that holds it from just before the
-match, behind `…`. `list --full` and `show` mark
+match, behind `…`, and the first line counts the text files in the store's
+`docs/` that match too, by their `doc:` names (`2 files in docs/ match too:
+a.md, plans/b.md`), whatever the other filters. `list --full` and `show` mark
 where each amendment joined the body at a line break, naming who added it and
 when (`-- ada added below, 2026-10-10 04:22:11Z --`); an amendment that went
 on with a line is unmarked. `--last N` keeps the first text and the newest N
@@ -310,18 +326,32 @@ your previous write, the line names those entries too (`1 new from others:
 by whole id or its 10- or 17-character tail, read through that entry's head
 (`cites 412907-3be -> 520114-a1b bug [resolved]: …`), then a line for each
 entry whose body cites any version of it (`cited by …`). An id from another
-store, or a tail two entries share, names no entry.
+store, or a tail two entries share, names no entry. When more than 10 cite it,
+the newest 3 of each kind and every open one print, and a line counts the rest by
+kind (`+3 more cite this entry: note 1, task 2 (--full)`): `show ID --full`
+prints them all. An entry with 5 or more amendments ends with a line that names
+`--last N`.
 
 ## Store commits
 
 `symbion commit` takes the entries this agent session wrote, under any author
 (with no session, your author's), and every changed file in the store;
 `--author NAME` takes NAME's entries that no agent session wrote too. From
-another project's tree (`--dir` or `$SYMBION_DIR` from outside the store's project) it takes no
+another project's tree (`--dir` or `$SYMBION_DIR` from outside the store's project, or from
+outside every repo its `[repos]` lists) it takes no
 file but `arcs.jsonl`, the docs those entries name that no commit holds yet, and each file
 `--take PATH` names, and names the first three files it left, on the output's last line too;
 `--dry-run` lists each. symbion
-cannot tell who made an edit, so an edit goes in only when you name it, whole. An edit of another session's uncommitted entry brings that entry into
+cannot tell who made an edit, so an edit goes in only when you name it, whole.
+`--tag TAG` and `--id ID…` take part of what the commit would: the entries that carry
+TAG in their newest version, and those named, with the same files as from another
+project's tree. A subagent writes in its lead's session, so a plain `commit` also takes what
+others are halfway through. The rest is listed as `yours`. Each TAG and ID must name an entry
+the commit would take, or nothing is committed. `--not-tag TAG` takes the rest instead: all but the
+entries that carry TAG, or, beside `--tag` or `--id`, all of those but these. A TAG no
+pending entry carries gets a note, and leaves nothing out. `--files-only` takes no entry: only
+`arcs.jsonl` and each file `--take PATH` names. `arcs.jsonl` goes in whole, another batch's
+ticked boxes with it. An edit of another session's uncommitted entry brings that entry into
 your commit: a
 commit never holds an edit without the version it edits. Its
 commit message ends with a `Rows: claude 3` trailer naming them by author. When
@@ -333,6 +363,14 @@ for the author it records, and a change that records none (a hand edit) as
 `summary` prints as `last wrap by`. With nothing pending, a wrap commits the
 message alone, where a plain `commit` exits 1. The store's git log is the
 journal: `git -C <store> log --grep '^Wrap: '`.
+
+`commit --dry-run` prints a line per entry, its state first: `new`, or `changed` with how
+it differs from the last commit, as `[resolved; tags +x -y; refs +item:z; body added to]`.
+`body added to`: the old text stands whole, on lines of its own. `body edited`: it does not.
+`edited back, nothing differs`: a later edit took an earlier one back. A line for what the
+commit would leave starts with `left`. The flags that narrow a commit narrow this too:
+`symbion commit --dry-run --not-tag batch-1 | grep '^  changed'` prints each committed entry
+your session and its subagents changed outside that batch.
 
 In a shared store, a store commit is authored by the clone's git identity
 (`user.name`), not by `git_name`, and a wrap adds a `Side: NAME` trailer after

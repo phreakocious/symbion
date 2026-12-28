@@ -97,3 +97,13 @@ def test_dir_on_the_line_names_the_store_for_arcs(tmp_path):
     d = _store(tmp_path)
     _main(d, "arc", "create", "--name", "Tidy docs")
     assert tab(f"symbion --dir {d.as_posix()} arc todo ", tmp_path) == {"tidy-docs": "Tidy docs"}
+
+
+def test_a_flag_that_reads_a_file_completes_paths(tmp_path):
+    """--result-file and the rest read a file as --body-file does, and TAB
+    after them gave nothing (2026-12-20)."""
+    d = _store(tmp_path)
+    (tmp_path / "verdict.md").write_text("x")
+    for verb in ("add check --body-file", "add check --checked-file", "resolve x --result-file",
+                 "supersede x --append-file", "supersede x --prepend-file"):
+        assert "verdict.md" in tab(f"symbion --dir {d.as_posix()} {verb} ver", tmp_path), verb

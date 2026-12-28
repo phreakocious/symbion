@@ -493,6 +493,33 @@ def test_a_files_gotcha_reaches_a_session_the_first_time_it_touches_the_file(git
     assert _touch(env, "") == "" and _touch(env, "not json") == ""
 
 
+def test_a_blind_reviewer_gets_no_gotcha(git_repo, tmp_path):
+    """A row's text can hold the verdict a blind reviewer was sent to reach,
+    and a rule in its prompt did not keep the hook quiet (2026-12-22). Claude
+    Code sends the type of the agent a call is from, ahead of tool_input
+    (2.1.354); the same word in a tool's own arguments mutes nothing."""
+    s = tmp_path / "proj-notes"
+    store.ensure_store(s)
+    store.add(s, kind="note", target={"type": "file", "name": "README.md"}, author="ann",
+              tags=["gotcha"], body="readme trap")
+    env = {**SRC_ENV, "PATH": TOOLS, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "c")}
+    r = subprocess.run([SH, str(HOOK)], cwd=git_repo, capture_output=True, text=True, env=env,
+                       input=json.dumps({"session_id": "s1", "hook_event_name": "SessionStart"}))
+    assert r.returncode == 0, r
+
+    def call(aid, typ, tool="Read", **args):
+        return _touch(env, {"session_id": "s1", "agent_id": aid, "agent_type": typ,
+                            "tool_name": tool,
+                            "tool_input": args or {"file_path": f"{git_repo}/README.md"}})
+    for n, typ in enumerate(("blind", "blind-auditor", "audits:blind-pass")):
+        assert call(f"b{n}", typ) == "", typ
+        assert call(f"b{n}", typ, "Bash", command="git grep -n x -- README.md") == "", typ
+    assert "readme trap" in call("a1", "general-purpose")
+    assert "readme trap" in call("a2", "colorblind-check"), "only a name that starts with it"
+    assert "readme trap" in call("a3", "Explore", file_path=f"{git_repo}/README.md",
+                                 agent_type="blind-auditor")
+
+
 def test_a_subagent_gets_a_gotcha_the_main_agent_already_had(git_repo, tmp_path):
     """A subagent's calls shared the session's marks, so a row the main agent
     got never reached a subagent that went on to edit the file (a review,
@@ -841,6 +868,29 @@ def test_a_doc_gotcha_fires_on_the_docs_path_in_its_store(git_repo, tmp_path):
     s = tmp_path / "proj-notes"
     assert "doc trap" in bash(f"cat {s}/docs/trial-notes.md")
     assert bash(f"cat {s}/trial-notes.md", sid="s2") == ""
+
+
+def test_a_gotchas_first_200_characters_reach_the_hook_whole(git_repo, tmp_path):
+    """A first paragraph of exactly 200 characters passes the write's length
+    check, and the hook dropped its last word when evidence stood below it:
+    the `…` was counted in the 200 (2026-12-25)."""
+    def lead(n):
+        return ("word " * 60)[:n - 5].rstrip().ljust(n - 5, "x") + " last"
+
+    sizes = (199, 200, 201)
+    assert [len(lead(n)) for n in sizes] == list(sizes)
+    bash = _gotcha_session(git_repo, tmp_path, None, [
+        *(({"type": "file", "name": f"alone{n}.py"}, [], lead(n)) for n in (199, 200)),
+        *(({"type": "file", "name": f"more{n}.py"}, [], lead(n) + "\n\nSeen twice.")
+          for n in sizes)])
+
+    def printed(name):
+        return bash(f"cat {name}.py").rsplit("): ", 1)[1].strip()
+
+    for n in (199, 200):
+        assert printed(f"alone{n}") == lead(n)
+        assert printed(f"more{n}") == lead(n) + "…", n
+    assert printed("more201") == lead(201).removesuffix(" last") + "…", "one over: its last word"
 
 
 def test_a_gotcha_the_session_edits_reaches_its_hook_as_edited(git_repo, tmp_path):

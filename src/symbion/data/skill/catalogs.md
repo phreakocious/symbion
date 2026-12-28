@@ -8,7 +8,7 @@ one per line. It runs in `sh` (dash on Debian and Ubuntu; on Windows, the one
 Git for Windows installs) in the root of the current worktree, with
 `$SYMBION_DIR` set to the store. From a repo the store does not belong to (a
 hub writing with `--dir ../<sat>-notes`), it runs in the store's own project,
-and a note on stderr says so; check stamps come from there too. A typed name
+and a note on stderr says so, once a session; check stamps come from there too. A typed name
 matches as SKILL.md says, with one addition: a read (`list --target`, `context
 --target`) first takes a name the store already holds, so entries on a deleted
 file stay readable by its old name. A line may add a tab and a description:
@@ -66,7 +66,10 @@ holds a commit), else the repo you stand in; outside every repo it needs
 
 To convert a store with one repo: list the repo under the name its `file` entries
 will take, move `[catalogs] file` and `[renames] file` under that name, then
-run `symbion rename --type file --to-type NAME`. A store already shared by
+run `symbion rename --type file --to-type NAME`. It is complete when
+`symbion list --json | jq '[.[] | .target, .refs[]? | select(.type == "file")] |
+length'` prints 0; with `--all`, earlier versions keep the old type, and
+`list --type file` lists the new types too. A store already shared by
 several repos, with a catalog type per repo: name each `[repos]` key after
 that type, and its entries carry over; its `[catalogs]` entry may go. A commit
 stored short, because the repo you stood in lacked it, moves onto its full id

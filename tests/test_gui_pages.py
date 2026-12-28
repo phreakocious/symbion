@@ -2407,6 +2407,17 @@ async def test_an_unknown_path_gets_symbions_404_not_niceguis(user: User, ctx_wi
     assert "sad_face" not in r.text and "<svg" not in r.text.split("<body")[1]
 
 
+async def test_an_unknown_path_on_a_read_only_serve_gets_a_small_page(user: User, ctx_with_notes,
+                                                                     monkeypatch):
+    """The public demo has one event loop: a scanner's wrong paths each built
+    the whole shell, and visitors waited behind them (2026-11-21)."""
+    monkeypatch.setenv("SYMBION_READ_ONLY", "1")
+    r = await user.http_client.get("/no/such/<b>page")
+    assert r.status_code == 404 and len(r.content) < 1000, len(r.content)
+    assert "nothing is served at /no/such/&lt;b&gt;page" in r.text
+    assert '<a href="/">back to the notebook</a>' in r.text and "color-scheme:dark" in r.text
+
+
 async def test_a_page_that_fails_says_why_inside_symbions_chrome(user: User, ctx_with_notes,
                                                                 caplog):
     from nicegui import ui

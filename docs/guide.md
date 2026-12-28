@@ -174,13 +174,15 @@ calls included (a Bash command that exits non-zero is one): the first time a
 session's call names a file that an entry tagged `gotcha` is on, a symbion
 command aside, and again the first time it edits that file, the agent
 gets that entry's lead, its age, how many commits have changed the file since,
-and the command that retires it: a gotcha has no status, and the agent in
-the file is the one placed to judge whether it still holds. A read whose new
+and the command that retires it: the agent in the file is the one placed to
+judge whether it still holds. A resolved entry no longer prints. A read whose new
 entries lie on more than two files lists each by its id and target instead,
 once; a later call that names one or two of those files prints theirs in full.
 At the edit, an
 entry the agent already got in full comes back as one line of ids, with the
-`symbion show` command that prints them: the hook answers after the edit. It reads a list
+`symbion show` command that prints them: the hook answers after the edit. A subagent whose
+type starts with `blind` (`.claude/agents/blind-auditor.md`) gets none: an entry can hold
+the verdict a blind reviewer was sent to reach. The hook reads a list
 the session-start hook writes under
 `~/.cache/symbion/gotchas/`, and the package's directory from
 `~/.cache/symbion/skill_dir`, which the plugin's session-start hook writes from
@@ -316,13 +318,20 @@ print as plain text, from either hook.
 | `error: …/.symbion is a link to …` or `error: cannot read …/.symbion` | `.symbion` is there but is not a file symbion can read; the message gives the fix |
 | nothing | no store, no `.symbion` and no `SYMBION_DIR`, or the plugin is not installed (Claude Code, Antigravity, Hermes Agent), or the Pi package is not, or the hook is not registered or not trusted (Codex) |
 
-**3. Tell the agent.** One line in `CLAUDE.md` (Claude Code) or `AGENTS.md`
-(Codex, Antigravity), and for Hermes Agent in the first of `.hermes.md`,
-`AGENTS.override.md`, `AGENTS.md` and `CLAUDE.md` it finds, else a new `AGENTS.md`:
+**3. Tell the agent.** One line in the instructions file it reads:
 
 ```
 - We use symbion for durable notes and tickets.
 ```
+
+- Claude Code: `CLAUDE.md`.
+- Codex: `AGENTS.md`.
+- Antigravity: `AGENTS.md` or `GEMINI.md`, whichever exists, else a new
+  `GEMINI.md`. It never reads `CLAUDE.md`, and a new `AGENTS.md` would hide
+  `CLAUDE.md` from Pi and Hermes Agent.
+- Pi: the first of `AGENTS.override.md`, `AGENTS.md` and `CLAUDE.md` it finds.
+- Hermes Agent: the first of `.hermes.md`, `AGENTS.override.md`, `AGENTS.md` and
+  `CLAUDE.md` it finds, else a new `AGENTS.md`.
 
 Without its plugin, Hermes Agent runs no hook and needs a second line. Hermes reads only the
 first of `.hermes.md`, `AGENTS.override.md`, `AGENTS.md` and `CLAUDE.md` it
@@ -422,6 +431,17 @@ tree, as with `--dir ../other-notes`, it takes no file but `arcs.jsonl` and the 
 your entries name: the store's other changed files may be its own project's work, half done,
 and it names them, on its last line too. `--take PATH` takes a file you changed, its whole
 change: symbion cannot tell who made an edit.
+An agent's subagents write in its session, so its `commit` takes all of their entries.
+To commit one batch while others are still being written, tag each batch's entries and name the
+tag: `symbion commit --tag batch-1 -m "…"`. It takes those entries, `arcs.jsonl` and the
+new docs they name, and lists what it left. `--id ID…` names entries one by one, and
+`--not-tag batch-2` takes all but a batch still being written: an entry that lacks its
+batch's tag goes in, so read `--dry-run` first. All three repeat, and none goes with `--all`
+or `--wrap`. To commit files while entries are still being written, name them and take no entry:
+`symbion commit --files-only --take docs/counts.md -m "…"`.
+Before a commit of subagents' work, `symbion commit --dry-run` says which entries are new,
+and how each one an earlier commit holds has changed: its tags, refs or status, and whether its
+text was added to or edited.
 A line the last commit holds that is gone from `notes.jsonl`, with no copy an edit
 kept under a new id (a hand edit, a repair), is no session's: `commit` and its dry
 run name it, and only `commit --all` takes the removal.
@@ -511,7 +531,7 @@ to an entry stays good (`serve` prints it, and `--port` picks another). It has:
 
 - a Summary page: what waits on you (a question someone else wrote last, or
   your own entry someone else answered), the last wrap's handoff, and what
-  is due, then boards by kind. Each entry shows once;
+  is due, then boards by kind, without the entries that wait or are due;
 - a peek: a click on an entry's words opens it beside the page, whole, with
   its earlier versions; `j`/`k` move to the next or previous entry, and in
   the peek `x` resolves, `s` stars, `e` edits, `a` answers, `o` opens its

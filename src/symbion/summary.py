@@ -9,6 +9,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from functools import lru_cache
 from itertools import pairwise, zip_longest
 from pathlib import Path
 
@@ -44,6 +45,9 @@ NAME_CHARS = 120
 # is never capped by default: the agent indexes that array whole.
 LIST_CAP = 25
 LIST_BODY_CHARS = 160
+CITERS_CAP = 10       # `show` prints this many `cited by` lines whole; past it,
+CITERS_EACH = 3       # the newest few of each kind, and every open one
+LAST_HINT = 5         # amendments from which `show` ends by naming --last
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 # `**x**` and `*x*` when the opening stars follow a space, the start, a `(` or
 # a quote, and come before text or a code span, not before a space, a star or
@@ -499,6 +503,7 @@ def empty_summary() -> dict:
         "due_elided": 0,
         "untouched": [],
         "untouched_elided": 0,
+        "untouched_asked": {},          # an open question -> the untouched entries it names
         "others": [],
         "others_elided": 0,
         "park_kind": None,
@@ -649,10 +654,12 @@ def phase_counts(notes, act) -> list[list]:
 
 
 def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
-            pending=None) -> dict:
+            pending=None, rule=waits, floor=None) -> dict:
     """`side` is the reader's in a shared store, else None: session start
     is that side's, and each other side reaches it as one line, `others`.
-    `pending`, the store's `pending_rows`, when the caller reads them too."""
+    `pending`, the store's `pending_rows`, when the caller reads them too.
+    `rule` says which open rows wait on the reader, and `floor`, a time, lists
+    a closed row from then on though the reader has written since: `--waiting`."""
     loaded = seen_from(S.load(store_dir), side)
     every = S.heads(loaded)
     by_id = {n.id: n for n in loaded}
@@ -674,7 +681,7 @@ def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
     # reader's own rows, and three of four fresh agents read the lines under
     # the count as those rows (2026-10-14). One that is also due keeps its
     # phrase there.
-    waiting = S.newest_first(n for n in notes if waits(reader, by_id, n))
+    waiting = S.newest_first(n for n in notes if rule(reader, by_id, n))
     w_cap = len(waiting) if full else WAITING_CAP
     due_all = due_soon(notes, _now)
     due_of = {n.id: st for n, st in due_all}
@@ -699,15 +706,16 @@ def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
     # open question's cite only: across stores, a newer cite from
     # any row was a passing mention as often as a triage (2026-10-27).
     one = cite_ids(by_id)
-    asked = {_tip_id(loaded, i) for q in notes
+    asked = {_tip_id(loaded, i): q.id for q in notes
              if q.kind == "question" and S.read_status(q) == "open"
              for t in _CITE.findall(q.body or "") if (i := one.get(t))}
     untouched = sorted((n for label, k in kinds.items() if k.status and not k.parked
                         for n in open_outside_arcs(notes, label, active)
                         if n.id not in shown_above and not n.due and not n.spec.verdict
-                        and n.id not in asked
                         and not waits(reader, by_id, n) and active_days(n) >= UNTOUCHED_DAYS),
                        key=lambda n: (S.written_at(n), n.id))
+    untouched_asked = Counter(asked[n.id] for n in untouched if n.id in asked)
+    untouched = [n for n in untouched if n.id not in asked]
     u_cap = len(untouched) if full else UNTOUCHED_CAP
     shown_above |= {n.id for n in untouched}
     picked = {n.id for label, k in kinds.items() if k.status and not k.parked
@@ -748,11 +756,15 @@ def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
     pos = {n.id: i for i, n in enumerate(loaded)}
     since = max(((S.written_at(n), pos[n.id]) for n in loaded if n.author == reader),
                 default=None)
+    if since and floor:
+        since = min(since, (floor, -1))     # -1: a row in that second may postdate it
 
     def answered(n) -> bool:
         if reader not in (_root(by_id, n).author, _closer(by_id, n).author):
             return False
         for new, old in pairwise(_chain(by_id, n)):
+            if new.author == reader:        # it has written on the row since: answered
+                return False
             if wrote_it(reader, new.author) and (
                     new.body != old.body or S.read_status(old) != "resolved"):
                 return (S.written_at(new), pos[new.id]) > since
@@ -864,6 +876,7 @@ def summary(store_dir, cfg, full=False, _now=None, reader=None, side=None,
         "untouched": [{**digest(n, HEAD_CHARS), "active_days": active_days(n)}
                       for n in untouched[:u_cap]],
         "untouched_elided": max(0, len(untouched) - u_cap),
+        "untouched_asked": dict(untouched_asked),
         "others": others[:x_cap],
         "others_elided": max(0, len(others) - x_cap),
         # The kind that parks a status row, named in the untouched line's ways out.
@@ -1103,6 +1116,14 @@ def at_seams(body: str, seams, last=None) -> list[tuple[str, str | None]]:
 _CITE = re.compile(r"(?<![\w-])(\d{8}-\d{6}-\d{6}-[0-9a-f]{3}|(?:\d{6}-)?\d{6}-[0-9a-f]{3})(?![\w-])")
 
 
+@lru_cache(maxsize=None)
+def _cites(body: str) -> tuple:
+    """The cites in a body, kept for the process: `show` with eight ids read
+    every body in the store eight times, about half the call's time on a large
+    store (2026-12-23). The GUI never calls this, so nothing outlives a verb."""
+    return tuple(_CITE.findall(body))
+
+
 def cite_ids(ids) -> dict:
     """Each id, and each of its 10- and 17-character tails -> the one id it
     names, or None when several share the tail."""
@@ -1122,9 +1143,11 @@ def _tip_id(notes, i: str) -> str | None:
         return None
 
 
-def links(notes, n) -> list[str]:
+def links(notes, n, full: bool = False) -> list[str]:
     """A line for each row n's body cites, read through that row's head,
     then one for each head whose body cites any version of n, newest first.
+    Past CITERS_CAP of those and without `full`, the newest CITERS_EACH of each
+    kind and every open one, and a line that counts the rest.
     Across many stores, over half the cites between rows named a version
     since superseded, mostly by a resolve, and only a `show` of each said so
     (2026-10-11). A cite names one row here: another store's id, or a tail
@@ -1135,7 +1158,7 @@ def links(notes, n) -> list[str]:
     def cited(m) -> dict:
         """Each row m's body cites -> the first spelling it is cited by."""
         out = {}
-        for t in _CITE.findall(m.body or ""):
+        for t in _cites(m.body or ""):
             if (i := one.get(t)) and i not in out:
                 out[i] = t
         return out
@@ -1159,7 +1182,17 @@ def links(notes, n) -> list[str]:
             heads[h.id] = line(f"cites {t}" + (f" -> {h.id[-10:]}" if h.id != i else ""), h)
     by = [h for h in S.newest_first(S.heads(notes))
           if h.id not in mine and mine & cited(h).keys()]
-    return [*heads.values(), *(line(f"cited by {h.id[-10:]}", h) for h in by)]
+    shown, seen, hid = [], Counter(), Counter()
+    for h in by:
+        seen[h.kind] += 1
+        if (full or len(by) <= CITERS_CAP or seen[h.kind] <= CITERS_EACH
+                or S.read_status(h) == "open"):
+            shown.append(h)
+        else:
+            hid[h.kind] += 1
+    rest = [f"+{hid.total()} more cite{'s' if hid.total() == 1 else ''} this entry: "
+            + ", ".join(f"{k} {c}" for k, c in sorted(hid.items())) + " (--full)"] if hid else []
+    return [*heads.values(), *(line(f"cited by {h.id[-10:]}", h) for h in shown), *rest]
 
 
 def added(by_id, n, reader, chars) -> dict:
@@ -1230,6 +1263,36 @@ def change_words(prev, n) -> str:
         and set(prev.tags) <= set(n.tags)
     return "starred it" if star else \
         "changed its " + ", ".join("due date" if f == "due" else f for f in fields)
+
+
+def pending_change(was: dict, now: dict) -> str:
+    """What turned `was`, the last commit's version of an entry, into `now`,
+    both rows of notes.jsonl: `resolved; tags +corrected; body added to`.
+    `body added to` says the old text stands whole, on lines of its own;
+    `body edited`, that it does not. An edit taken back by a later one leaves
+    a row that differs only in its stamps. For the agent that checks what its
+    subagents wrote before it commits (dogfood, 2026-12-22)."""
+    def name(o):
+        n = o.get("name") or ""
+        return f"{o['type']}:{n[:7] if o['type'] == 'commit' else n}"
+
+    def said(f, a, b):
+        if f == "status" and "resolved" in (a, b):
+            return "resolved" if b == "resolved" else "reopened"
+        if f in ("tags", "refs"):
+            a, b = ({x if f == "tags" else name(x) for x in v or ()} for v in (a, b))
+            return " ".join([f, *(f"+{x}" for x in sorted(b - a)), *(f"-{x}" for x in sorted(a - b))])
+        if f == "target":
+            a, b = name(a), name(b)
+        elif f not in ("kind", "status", "due", "arc_id"):
+            return f"{f} changed"
+        return f"{f} {a or 'none'} -> {b or 'none'}"
+    out = [said(f, was.get(f), now.get(f)) for f in (*_CHANGED, "options")
+           if (was.get(f) or None) != (now.get(f) or None)]
+    a, b = (was.get("body") or "").strip(), now.get("body") or ""
+    if a != b.strip():
+        out.append("body added to" if f"\n{a}\n" in f"\n{b}\n" or not a else "body edited")
+    return "; ".join(out) or "edited back, nothing differs"
 
 
 def added_lines(a) -> list[dict]:
@@ -1348,9 +1411,60 @@ def _last_change(paint, r) -> str:
     return "  " + paint(f"(last change {f'{k}d ago' if k else 'today'})", "meta")
 
 
-def render_summary(d: dict, paint=plain, person: bool = False) -> str:
+def _waiting_head(n: int, paint, person: bool = False) -> str:
+    it, each = ("it", "it") if n == 1 else ("them", "each")
+    return paint(f"{_count(n, 'open entry')} {'waits' if n == 1 else 'wait'} on you: "
+                 f"someone else wrote the newest word on {each}"
+                 + ("" if person else f"; act on {it} or name {it} to the user before other work"),
+                 "warn")
+
+
+def _waiting_rows(d, paint) -> list[str]:
+    out = []
+    for r in d.get("waiting", ()):
+        lead = f"{paint(r['phrase'], due_role(r['past'], r['days']))} " if r.get("phrase") else ""
+        out.append("  " + lead + _labelled(paint, {k: v for k, v in r.items() if k != "waits"}))
+    return out
+
+
+def _closed_rows(d, paint) -> list[str]:
+    out = []
+    for c in d.get("closed", ()):
+        # `closed by` names the closer, so a `last by` the same name says it twice.
+        twice = _named(c, "last") == _named(c, "closed_by") if c.get("last") else False
+        out.append("  " + _labelled(paint, {k: v for k, v in c.items()
+                                            if not (twice and k in ("last", "last_via"))},
+                                    first=paint("closed by " + _named(c, "closed_by"), "good")))
+    return out
+
+
+def _unreadable(d, paint) -> str:
+    return paint(f"{_count(d['unreadable'], 'entry')} unreadable, first: {d['unreadable_first']}",
+                 "bad")
+
+
+def render_waiting(d: dict, paint=plain, person: bool = False) -> str:
+    """`summary --waiting`: the rows that wait on the reader, and nothing else.
+    It says so when there are none: a loop reads silence as a failure. An
+    agent closing the person's row asks nothing of them, so a person gets the
+    open ones alone."""
+    waiting, closed = d["waiting"], () if person else d["closed"]
+    me = " ".join(filter(None, ["symbion", d.get("named_store")]))
+    out = [_waiting_head(len(waiting), paint, person), *_waiting_rows(d, paint)] if waiting else []
+    if k := len(closed):
+        out += [paint(f"{_count(k, 'closed entry')} {'has' if k == 1 else 'have'} someone else's "
+                      f"newest word: act on {'it' if k == 1 else 'them'}; `{me} supersede ID "
+                      f"--append --body TEXT` takes {'it' if k == 1 else 'one'} off this list",
+                      "warn"), *_closed_rows(d, paint)]
+    return "\n".join([*(out or [paint("nothing waits on you", "meta")]),
+                      *([_unreadable(d, paint)] if d["unreadable"] else [])])
+
+
+def render_summary(d: dict, paint=plain, person: bool = False, say_none: bool = False) -> str:
     """`person`: printed at a terminal, where each line says what it shows
-    and none tells an agent what to do (the user, 2026-10-26)."""
+    and none tells an agent what to do (the user, 2026-10-26). `say_none`: the
+    `summary` someone runs, the wrap to find the untouched entries, says when
+    there are none; session start does not spend a line on it."""
     counts = ", ".join(f"{paint(label, 'kind:' + label)} {n}" for label, n in d["open"].items())
     # `bug 0` beside a bug filed in an arc read as bug-free (2026-09-27).
     in_arcs = f"; {d['open_in_arcs']} open in arcs" if d.get("open_in_arcs") else ""
@@ -1374,14 +1488,8 @@ def render_summary(d: dict, paint=plain, person: bool = False) -> str:
     if d.get("repos"):
         out.append("  " + repos_line(d))
     if n := len(d.get("waiting", ())) + d.get("waiting_elided", 0):
-        out.append("  " + paint(f"{_count(n, 'open entry')} {'waits' if n == 1 else 'wait'} on you: "
-                                f"someone else wrote the newest word on "
-                                f"{'it' if n == 1 else 'each'}; act on {'it' if n == 1 else 'them'} "
-                                f"or name {'it' if n == 1 else 'them'} to the user before other work",
-                                "warn"))
-    for r in d.get("waiting", ()):
-        lead = f"{paint(r['phrase'], due_role(r['past'], r['days']))} " if r.get("phrase") else ""
-        out.append("  " + lead + _labelled(paint, {k: v for k, v in r.items() if k != "waits"}))
+        out.append("  " + _waiting_head(n, paint))
+    out += _waiting_rows(d, paint)
     if d.get("waiting_elided"):
         out.append("  " + paint(f"+{d['waiting_elided']} more waiting (--full)", "meta"))
     for r in d.get("due", ()):
@@ -1411,12 +1519,7 @@ def render_summary(d: dict, paint=plain, person: bool = False) -> str:
         out.append("  " + _labelled(paint, p))
     if d["priority_elided"]:
         out.append("  " + paint(f"+{d['priority_elided']} more priority (--full)", "meta"))
-    for c in d.get("closed", ()):
-        # `closed by` names the closer, so a `last by` the same name says it twice.
-        twice = _named(c, "last") == _named(c, "closed_by") if c.get("last") else False
-        out.append("  " + _labelled(paint, {k: v for k, v in c.items()
-                                            if not (twice and k in ("last", "last_via"))},
-                                    first=paint("closed by " + _named(c, "closed_by"), "good")))
+    out += _closed_rows(d, paint)
     if d.get("closed_elided"):
         out.append("  " + paint(f"+{d['closed_elided']} more closed (--full)", "meta"))
     for p in d.get("people", ()):
@@ -1450,6 +1553,11 @@ def render_summary(d: dict, paint=plain, person: bool = False) -> str:
             # Not at the first request: a plan tacked onto an answer about something else went
             # unread, and in a loop plans piled up unanswered (dogfood, 2026-11-04 to 11-12).
             f": once the user's first task is done, or at the wrap, {settle}{ways}"), "warn"))
+    elif say_none and any(d["open"].values()):
+        held = " and ".join(f"the {c} that open question {q[-10:]} names"
+                            for q, c in d.get("untouched_asked", {}).items())
+        out.append("  " + paint(f"untouched for {UNTOUCHED_DAYS} or more active days: none"
+                                f"{f' but {held}' if held else ''}", "meta"))
     for r in d.get("untouched", ()):
         lead = paint(f"untouched {r['active_days']} active days", "meta")
         out.append(f"  {lead} " + _labelled(paint, r))
@@ -1465,8 +1573,7 @@ def render_summary(d: dict, paint=plain, person: bool = False) -> str:
         out.append("  " + paint(f"{' and '.join(bits)} not yet in the store's git "
                                 f"({d.get('commit_hint') or 'symbion commit'})", "warn"))
     if d["unreadable"]:
-        out.append("  " + paint(f"{_count(d['unreadable'], 'entry')} unreadable, "
-                                f"first: {d['unreadable_first']}", "bad"))
+        out.append("  " + _unreadable(d, paint))
     if d.get("unreadable_arcs"):
         out.append("  " + paint(f"{_count(d['unreadable_arcs'], 'arc line')} unreadable, "
                                 f"first: {d['unreadable_arcs_first']}", "bad"))

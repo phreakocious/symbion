@@ -35,6 +35,12 @@ if [ -z "$sid" ]; then
   esac
 fi
 case "$sid" in ''|*[!A-Za-z0-9_-]*) exit 0 ;; esac
+# A blind reviewer's call: a row's text can hold the verdict it was sent to
+# reach. Its dispatcher picks the agent's type, so it has nothing to remember,
+# where a rule in its prompt was missed (2026-12-22). A plugin's reads
+# `plugin:blind-x`.
+val agent_type
+case "$_v" in blind*|*:blind*) exit 0 ;; esac
 list="${XDG_CACHE_HOME:-$HOME/.cache}/symbion/gotchas/$sid"
 [ -s "$list" ] || exit 0
 # What the tool was asked to do, never what it returned: a file's content

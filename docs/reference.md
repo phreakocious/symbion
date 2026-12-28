@@ -92,8 +92,8 @@ where two separate adds would store both.
   two copies of a store, the session-start summary line by line, what a write
   prints, terminal against pipe, and store commits are in the skill's
   [mechanics.md](../src/symbion/data/skill/mechanics.md).
-- **Parked means parked.** An `idea` never prints in `arc todo` or `context`,
-  and prints in `summary` only from its `--due` date on, when it is starred,
+- **Parked means parked.** An `idea` never prints in `arc todo`, or in `context`
+  with no target, and prints in `summary` only from its `--due` date on, when it is starred,
   or when someone other than the reader wrote it (`from <author>`; the three
   newest, then `+N more from others`). Close one with
   `resolve <id> --add-tag adopted --body "why"` or `--add-tag retired`.
@@ -146,7 +146,7 @@ where two separate adds would store both.
   share it. `SYMBION_DIR` or `--dir PATH` (anywhere in the argv) override. A
   store named from another repo, or a command run inside a store (to edit
   `symbion.toml`, say), resolves in the store's own repo. A write or a catalog
-  run says so on stderr.
+  run says so on stderr, once a session in an agent's.
   A named store that no project claims resolves where you stand, and a check
   or a prediction written to it says whose HEAD it took.
   `init` inside a store refuses.
@@ -170,7 +170,8 @@ where two separate adds would store both.
   and each repo's `.symbion` names the store. From a listed repo, or a linked
   worktree of one, symbion stands in that repo; from anywhere else, in none,
   and a check on no repo's object, or a catalog type that is no repo's, is
-  refused there. The
+  refused there. A `commit` from there takes no file but `arcs.jsonl`, the new
+  docs its entries name, and what `--take` names. The
   summary's `repos in <store>:` line names the store, marks where you stand,
   gives each other repo's path from the cwd, and marks a repo not on this
   machine. `file:PATH` is read from
@@ -180,8 +181,10 @@ where two separate adds would store both.
   one `{id, phase, by, at}` per box moved, with `from`, the phase it left, when the move changed it, or `{id, phase}` when only its order is kept), `symbion.toml`, and the
   `README.md` and `.gitignore` that `init` writes. Run on a repo that has files
   and history, `init` makes it a store and keeps both, and an existing
-  `.gitignore` gets the `.lock` and `.tmp.*` lines it lacks. `archive/` holds files
-  copied in to keep (`adoption.md`); `commit` names any path there git ignores.
+  `.gitignore` gets the `.lock`, `.tmp.*`, `__pycache__/` and `.DS_Store` lines it
+  lacks; `init` run again adds them to an older store. `archive/` holds files
+  copied in to keep (`adoption.md`); `commit` names any path there that a copied
+  tree's own `.gitignore` hides.
   An edit keeps a field this symbion does not know, such as a newer release's,
   on the entry or arc as written.
 - **Writer:** each version holds `"writer": {"name": NAME, "at": TIME}`: who ran
@@ -245,12 +248,13 @@ where two separate adds would store both.
   keeps its id, so each cite of it still holds. If the store has a remote,
   force-push it and re-clone each other copy. Last, add a `decision` entry that
   cites the entry and says who removed what, when and why, without the secret.
-  `show` on the entry lists that decision, so a reader who finds `***REMOVED***`
-  finds the reason too.
-- **Reading:** `symbion summary` (what the hook prints),
+  `show --full` on the entry lists that decision, so a reader who finds
+  `***REMOVED***` finds the reason too.
+- **Reading:** `symbion summary` (what the hook prints; `--waiting`, only what waits on you),
   `symbion context --target TYPE:NAME`, `symbion context --branch REF`,
   `symbion list --json`.
-  Every command that prints entries takes `--json`.
+  Every command that prints entries takes `--json`; `summary --waiting` prints
+  text only.
 
 ## Shared stores
 
@@ -363,8 +367,8 @@ install it with `pipx install -e /path/to/symbion` (or `uv tool install -e`).
 
 The specs in `docs/superpowers/specs/` are dated design records: why each
 decision was made. `SKILL.md` (in `src/symbion/data/skill/`, beside
-`adoption.md` and the hook) is what an agent reads; keep it short and its
-footgun list honest. If this clone is your installed symbion (an editable
+`adoption.md` and the hook) is what an agent reads; keep it short. If this
+clone is your installed symbion (an editable
 install), the plugin's stub and hooks, in Claude Code and in Antigravity, Pi's
 extension and Hermes's plugin reach that directory through `symbion skill`, and with `symbion init --yes --agent
 codex` or `--agent hermes`, `~/.agents/skills/symbion` or

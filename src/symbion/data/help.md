@@ -139,7 +139,7 @@ Three tags mean something to symbion:
 - `priority` stars an entry. It shows on the Summary's priority list and
   at the start of every agent's session until it is resolved or unstarred.
 - `gotcha` marks a trap on a file. An agent is shown it the first time it
-  touches that file in a session.
+  touches that file in a session, until the entry is resolved.
 - `retired` marks a record or a check that no longer holds: an entry of a
   kind that is never open. symbion stops offering it to agents as a current
   fact, gotcha warnings included, and leaves it off the Summary's boards and

@@ -132,6 +132,7 @@ CLI_STORE_CALLS = ALLOWED_STORE_READS | {
     "pending_rows", "rows_by_author", "arcs_by_writer",   # reads: what commit would take,
     "by_author",                                          # and how a line names their writers,
     "lost_rows",                                          # and a removal only --all takes
+    "committed_versions",                                 # and what each edited entry was
     "NOTES_FILE", "ARCS_FILE",
     "session_key", "sessions",                            # reads: the env's agent session,
                                                           # and the rows each session wrote

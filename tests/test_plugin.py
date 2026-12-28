@@ -19,8 +19,8 @@ PLUGIN = REPO / "plugin"
 START = PLUGIN / "hooks" / "session_start.sh"
 GOTCHAS = PLUGIN / "hooks" / "gotchas.sh"
 SKILL_DIR = Path(str(resources.files("symbion") / "data" / "skill")).resolve()
-NO_STORE = ("This project has no symbion store yet: /symbion:setup makes one, and "
-            "symbion schema lists its kinds after that.")
+NO_STORE = ("This project has no symbion store yet: /symbion:setup makes one, or `symbion init` "
+            "without the plugin, and `symbion schema` lists its kinds after that.")
 TO_SETUP = ("symbion: this project has a symbion store, but the symbion CLI is not "
             "installed or does not run: run /symbion:setup.\n")
 

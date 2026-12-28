@@ -637,11 +637,14 @@ def test_init_without_yes_on_a_set_up_project_has_nothing_to_change(repo, tmp_pa
                 and not ln.startswith("will keep")], out
 
 
+_IGNORES = ".lock\n.tmp.*\n__pycache__/\n.DS_Store\n"
+
+
 @pytest.mark.parametrize("ignore, added, after", [
-    ("cache/\n", ".lock, .tmp.*", "cache/\n.lock\n.tmp.*\n"),
-    ("cache/", ".lock, .tmp.*", "cache/\n.lock\n.tmp.*\n"),   # no final newline: cache/ stays whole
-    (".lock\n", ".tmp.*", ".lock\n.tmp.*\n"),
-    (None, ".lock, .tmp.*", ".lock\n.tmp.*\n"),   # none: the file init writes is named too
+    ("cache/\n", ".lock, .tmp.*, __pycache__/, .DS_Store", "cache/\n" + _IGNORES),
+    ("cache/", ".lock, .tmp.*, __pycache__/, .DS_Store", "cache/\n" + _IGNORES),   # no final newline: cache/ stays whole
+    (".lock\n__pycache__/\n", ".tmp.*, .DS_Store", ".lock\n__pycache__/\n.tmp.*\n.DS_Store\n"),
+    (None, ".lock, .tmp.*, __pycache__/, .DS_Store", _IGNORES),   # none: the file init writes is named too
 ])
 def test_init_makes_an_existing_repo_a_store_and_says_so(repo, tmp_path, capsys, ignore, added,
                                                          after):
@@ -693,14 +696,17 @@ def test_init_makes_a_dir_with_files_a_store_and_says_so(repo, tmp_path, capsys)
     assert run("init", store_dir=s) == 1
     out = capsys.readouterr().out
     assert f"will make {s} a store: git init there, and its files stay" in out, out
-    assert f"will add .lock, .tmp.* to {s / '.gitignore'}" in out, out
+    assert f"will add .lock, .tmp.*, __pycache__/, .DS_Store to {s / '.gitignore'}" in out, out
     assert "will create" not in out
 
 
 def test_a_write_adds_the_lines_a_store_gitignore_lacks(tmp_path):
     """Every write runs ensure_store, so a store made before init appended
-    them gets the lock and temp lines at its next write, and only once."""
+    them gets the lock and temp lines at its next write, and only once. It gets
+    no line it can do without: two clones of a shared store that each add one
+    refuse the next pull, so those wait for `init`."""
     store.ensure_store(tmp_path)
+    assert (tmp_path / ".gitignore").read_text() == _IGNORES
     (tmp_path / ".gitignore").write_text("cache/\n")
     assert store.ensure_store(tmp_path) is True
     assert (tmp_path / ".gitignore").read_text() == "cache/\n.lock\n.tmp.*\n"

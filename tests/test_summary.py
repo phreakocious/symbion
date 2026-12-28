@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from symbion import store, summary
+from symbion import cli, store, summary
 from symbion.config import Config
 
 pytestmark = pytest.mark.usefixtures("tmp_store")
@@ -1377,6 +1378,32 @@ def test_untouched_leaves_out_an_entry_an_open_question_cites(tmp_path, monkeypa
     monkeypatch.setattr(store, "_now_iso", lambda: _day(30))
     store.supersede(tmp_path, q, author="claude", status="resolved")
     assert [r["id"] for r in summary.summary(tmp_path, cfg)["untouched"]] == [t]
+
+
+def test_a_summary_someone_runs_says_when_no_entry_is_untouched(tmp_path, monkeypatch, capsys):
+    """The wrap checks the entries the summary lists as untouched, and with no
+    such line a reader could not tell none from a block it had missed, or from
+    entries an open question already holds (2026-12-22 to 12-25). Session start
+    has no use for the line."""
+    def text(*argv):
+        assert cli.main(["--dir", str(tmp_path), "summary", *argv]) == 0
+        return capsys.readouterr().out
+    monkeypatch.setenv("SYMBION_AUTHOR", "claude")
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"{}")))
+    store.ensure_store(tmp_path)
+    store.add(tmp_path, kind="note", target={"type": "item", "name": "n"}, body="x",
+              author="claude", created_at=_day(0))
+    assert "untouched" not in text(), "no open entry, nothing to check"
+    t = _untouched_store(tmp_path, summary.UNTOUCHED_DAYS - 1)
+    none = "  untouched for 5 or more active days: none"
+    assert f"{none}\n" in text()
+    assert "untouched" not in text("--hook")
+    store.add(tmp_path, kind="note", target={"type": "item", "name": "last"}, body="x",
+              author="claude", created_at=_day(27))
+    assert "none" not in text() and "untouched 5 active days" in text()
+    q = store.add(tmp_path, kind="question", target={"type": "project", "name": None},
+                  body=f"Close {t[-10:]}?", author="claude", created_at=_day(27)).id
+    assert f"{none} but the 1 that open question {q[-10:]} names\n" in text()
 
 
 def test_untouched_names_the_oldest_by_active_days_up_to_its_cap(tmp_path):

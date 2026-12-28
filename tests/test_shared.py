@@ -319,6 +319,21 @@ def test_a_pull_names_what_someone_else_wrote_in_it(sides, capsys):
     assert q[-10:] in head and "closed by" in head and not rows, out
 
 
+def test_a_pull_names_the_news_under_a_diff_tool_of_the_users(sides, capsys):
+    """The pull reads what it brought from a git diff, which a tool set as
+    `diff.external` writes in its own form: the news went unsaid (2026-12-27)."""
+    a, b = sides
+    git(a, "config", "diff.external", "echo")
+    q = publish(a, "Deploy on Friday or Monday?")
+    assert sym(b, "pull") == 0
+    assert sym(b, "resolve", q, "--body", "Monday.") == 0
+    assert sym(b, "commit", "--all") == 0
+    capsys.readouterr()
+    assert sym(a, "pull") == 0
+    out = capsys.readouterr().out
+    assert "in what the pull brought:" in out and q[-10:] in out, out
+
+
 def test_pull_merges_concurrent_appends_without_a_conflict(sides):
     a, b = sides
     ra = publish(a, "from A")

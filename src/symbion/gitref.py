@@ -1281,7 +1281,7 @@ def _file_history(cfg, paths, head: str, timeout: float | None = None) -> tuple[
         return {}, math.inf
     spec = "".join(f":(literal){p}\n" for p in paths)
     args = ("log", "--stdin", "-z", "--topo-order", "--no-renames", "--raw", "--no-abbrev",
-            "--format=%H %ct %P")
+            "--no-show-signature", "--format=%H %ct %P")
     stdin = f"{head or 'HEAD'}\n--\n{spec}"
     if timeout is None:
         out = _cached_git(cfg, (head, "log", *paths), *args, input=stdin)
@@ -1429,6 +1429,29 @@ def store_changes(store_dir) -> tuple[list[str], set[str]]:
     return sorted({e[3:] for e in entries}), {e[3:] for e in entries if e.startswith("??")}
 
 
+def docs_holding(store_dir, pattern: str, literal: bool) -> list[str] | None:
+    """The text files under the store's docs/ that hold `pattern`, by their
+    `doc:` names, those git ignores left out; None when git cannot run it: a
+    git built without PCRE, or a regex only Python reads. Git's grep, not
+    Python's: docs/ can hold far more than the entries do, and git skips
+    what is not text."""
+    # ponytail: no count for a regex on a git without PCRE (OpenBSD's); -E reads the
+    # patterns that mean the same in both, if someone there misses it.
+    r = _git(store_dir, "--no-optional-locks", "grep", "-l", "-i", "-I", "-z", "--untracked",
+             "--no-color", "-F" if literal else "-P", "-e", pattern, "--", "docs", errors="replace", keep=False)
+    if r.returncode not in (0, 1):
+        return None if any(p.is_file() for p in Path(store_dir, "docs").rglob("*")) else []
+    return sorted(p.removeprefix("docs/") for p in r.stdout.split("\0") if p)
+
+
+def ignore_rule(store_dir, path) -> tuple[Path, str, str] | None:
+    """(ignore file, line, pattern) of the rule that keeps `path`, named from
+    the store's root, out of `git add`; None when no rule does. `-v` also
+    names the `!` rule that lets a path back in."""
+    f = _git(store_dir, "check-ignore", "-v", "-z", "--stdin", input=path).stdout.split("\0")
+    return (Path(store_dir, f[0]), f[1], f[2]) if len(f) > 3 and not f[2].startswith("!") else None
+
+
 def committed(store_dir) -> str:
     """What HEAD took, as `commit` and the GUI's button say it: the `Rows:`
     trailer, then by name every path but the rows' file. `add -A` takes
@@ -1440,14 +1463,16 @@ def committed(store_dir) -> str:
                          "--format=%(trailers:key=Rows,valueonly)%x00"
                          "%(trailers:key=Arcs,valueonly)", errors="replace").stdout.partition("\0")
     rows, arcs = store.by_author(rows.strip()), store.by_author(arcs.strip())
-    paths = [p for p in _git(store_dir, "show", "-z", "--name-only", "--no-renames", "--format=", "HEAD")
+    paths = [p for p in _git(store_dir, "show", "-z", "--name-only", "--no-renames",
+                             "--no-show-signature", "--format=", "HEAD")
              .stdout.split("\0") if p.strip()]
     if not paths:                                 # a wrap with nothing pending
         return "committed: the message alone, no entries or files"
     files = [p for p in paths if p != store.NOTES_FILE]
     # `commit --all` took a lost line under a bare `committed` (2026-11-09).
-    lost = store.removed_rows(_git(store_dir, "show", "-U0", "--format=", "HEAD", "--",
-                                   store.NOTES_FILE, errors="replace", keep=False).stdout
+    lost = store.removed_rows(_git(store_dir, "show", *store.PATCH, "--no-show-signature", "--format=",
+                                   "HEAD", "--", store.NOTES_FILE, errors="replace",
+                                   keep=False).stdout
                               ) if store.NOTES_FILE in paths else []
     said = ([f"entries {rows}"] if rows else []) + \
         ([f"{len(lost)} line{'' if len(lost) == 1 else 's'} removed from {store.NOTES_FILE}: "

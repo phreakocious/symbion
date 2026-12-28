@@ -17,8 +17,8 @@ const TOOLS = new Map([["read", "Read"], ["edit", "Edit"], ["write", "Write"], [
 
 export const SETUP_PREFACE = "You are in Pi. Here this command is /symbion-setup. Wherever the steps " +
   "below run `symbion init`, add `--agent pi`. Pi reads one instructions file per directory, " +
-  "the first of AGENTS.md and CLAUDE.md it finds: add the line to whichever exists, and create " +
-  "AGENTS.md only when neither does. Pi expands no `!` line: run each one yourself and use its " +
+  "the first of AGENTS.override.md, AGENTS.md and CLAUDE.md it finds: add the line to that one, " +
+  "and create AGENTS.md only when none exists. Pi expands no `!` line: run each one yourself and use its " +
   "output. Once the CLI is installed, tell the user to run /reload so Pi loads the symbion skill.";
 // A Pi model loads a skill by reading its file; `/skill:` commands are the user's.
 export const WRAP_PREFACE = "You are in Pi. Where the steps below say to load `symbion:symbion`, " +

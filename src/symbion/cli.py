@@ -134,8 +134,8 @@ def _skill_dir() -> Path:
     return Path(str(resources.files("symbion") / "data" / "skill"))
 
 
-_NO_STORE_SCHEMA = ("This project has no symbion store yet: /symbion:setup makes one, and "
-                    "symbion schema lists its kinds after that.")
+_NO_STORE_SCHEMA = ("This project has no symbion store yet: /symbion:setup makes one, or `symbion init` "
+                    "without the plugin, and `symbion schema` lists its kinds after that.")
 # A sandboxed agent shell (agy's) stats a store outside its workspace and
 # refuses the open, so the store reads as there but unreadable.
 _OUT_OF_REACH = ("a store outside an agent's writable workspace needs the runtime's "
@@ -601,9 +601,9 @@ def _init(store_dir, cfg, store_from_env: bool = False, write: bool = False,
     in_git = (d / ".git").exists()
     ignore = d / ".gitignore"
     # A dir that becomes the store keeps its files, so a new .gitignore is named too.
-    missing = store.missing_ignores(d) if held or ignore.exists() else []
+    missing = store.missing_ignores(d, init=True) if held or ignore.exists() else []
     if write:
-        store.ensure_store(store_dir)       # an existing store gets any piece it lacks
+        store.ensure_store(store_dir, init=True)   # an existing store gets any piece it lacks
     if held and in_git:
         changed |= _act(write, "make", f"{store_dir} a store: its git repo, files and history stay")
     elif held:
@@ -947,7 +947,7 @@ def _list_gotchas(ctx, sid: str, deadline: float, start: bool = True) -> None:
         age = store.shown(at) if summ.age_days(at) == 0 else summ.when_added(at)
         if _other_side(by_id, n, side):
             age += f" by {summ._root(by_id, n).author}"
-        body = summ.clip(n.body or "", summ.GOTCHA_CHARS)
+        body = _hook_words(n.body)
         for t in _hook_targets(n, paths):
             # A call that named a ref read "is on <target>" alone, as if misfiled (2026-10-30).
             ref = "" if t == n.target else f", refers to {t.type}:{t.name}"
@@ -1038,6 +1038,23 @@ def _gotcha_len(n, lead=False) -> int:
     return len(summ.clip(s, len(s) + 1))
 
 
+def _hook_words(body) -> str:
+    """What the hook prints of a gotcha: its first GOTCHA_CHARS, then `…` where
+    more follows. `clip` counts the `…` in its n, so a first paragraph of
+    exactly GOTCHA_CHARS passed the length check and lost its last word
+    (2026-12-25)."""
+    return summ.clip(body or "", summ.GOTCHA_CHARS + 1)
+
+
+def _past_cut(body) -> str:
+    """The end of a long first paragraph, which the hook leaves out: given the
+    length alone, a near miss took three tries to fit (2026-12-23)."""
+    lead = _lead(body)
+    whole = summ.clip(lead, len(lead) + 1)
+    # With a word below it: a lead one over is printed whole when it stands alone.
+    return summ.clip(whole[len(_hook_words(lead + " .")) - 1:], summ.HEAD_CHARS)
+
+
 def _echo_gotcha_notes(written, ctx) -> None:
     """A live gotcha with no name the hook can match is never printed, and
     a store held several on an item or the project, written in silence
@@ -1065,7 +1082,27 @@ def _echo_gotcha_notes(written, ctx) -> None:
         f"the gotcha hook shows a session an entry's first {summ.GOTCHA_CHARS} chars; "
         "put the trap and its fix in a first paragraph that fits, evidence below it:",
         *(f"  {n.id}  first paragraph {_gotcha_len(n, lead=True)} chars: "
-          f"{summ.clip(n.body, summ.GOTCHA_CHARS)}" for n in long)]))
+          f"{_hook_words(n.body)}" for n in long)]))
+
+
+def _name_silenced(ctx, tip, note) -> None:
+    """The hook drops a resolved gotcha, and no write said so: one command tagged
+    a trap that still holds, the next resolved its entry, and the hook never had
+    it (2026-12-24). The write that silences it says so, a resolve or a tag on a
+    resolved entry; `tip` is the entry before it."""
+    paths = _path_types(ctx.cfg)
+
+    def silenced(n):
+        return n.status == "resolved" and bool(_hook_targets(replace(n, status=None), paths))
+    if not silenced(note) or tip is not None and silenced(tip):
+        return
+    plain = next((k for k, s in ctx.kinds.items() if not (s.status or s.verdict)), None)
+    cmd = " ".join(filter(None, ["symbion", _named_store(ctx), "supersede", note.id[-10:],
+                                 f"--kind {plain}" if plain else "--status open"]))
+    # A verdict kind changes to no plain one, and a judged prediction stays judged.
+    fix = "give it an entry of its own" if note.spec.verdict else f"`{cmd}` puts it back"
+    catalog.warn(f"{note.id} is a gotcha, and the hook prints no resolved entry: if the trap "
+                 f"still holds, {fix}")
 
 
 def _refuse_long_gotchas(ctx, verb, rows) -> bool:
@@ -1084,8 +1121,8 @@ def _refuse_long_gotchas(ctx, verb, rows) -> bool:
             for r in long]
     if not [k for k in keys if _first_in_session("gotcha-lead", k, unmarked=False)]:
         return False
-    which = ", ".join(f"{_gotcha_len(r, lead=True)} chars on {r.target.type}:{r.target.name}"
-                      for r in long)
+    which = ", ".join(f"{_gotcha_len(r, lead=True)} chars on {r.target.type}:{r.target.name} "
+                      f'(past the cut: "{_past_cut(r.body)}")' for r in long)
     print(_with_kept_body(
         f"{verb}: nothing was written: "
         + ("a gotcha's first paragraph runs " if len(long) == 1 else
@@ -1096,9 +1133,11 @@ def _refuse_long_gotchas(ctx, verb, rows) -> bool:
     return True
 
 
-def _gotcha_after(tip, args):
-    """The tags, status and body a supersede leaves, as the store's supersede
-    builds them, for `_refuse_long_gotchas`; None unless it is a gotcha."""
+def _gotcha_after(ctx, tip, args, new_refs):
+    """The tags, status, objects and body a supersede leaves, as the store's
+    supersede builds them, for `_refuse_long_gotchas`; None unless it is a
+    gotcha. A new target or ref is as typed, as add's are: a name resolves
+    under the store's lock only."""
     tags = args.tags if args.tags is not None else \
         sorted((set(tip.tags) | set(args.add_tags)) - set(args.rm_tags))
     if "gotcha" not in tags:
@@ -1113,8 +1152,15 @@ def _gotcha_after(tip, args):
     for old, new in args.replace or ():
         if body.count(old) == 1:
             body = body.replace(old, new)
-    return SimpleNamespace(tags=tags, status=args.status or tip.status, target=tip.target,
-                           refs=tip.refs, body=body)
+
+    def objects(rows):
+        return [store.Target(r["type"], r["name"]) for r in rows]
+    kind = ctx.kinds.get(args.kind)
+    target = objects([api.check_target(ctx, args.target)])[0] if args.target else tip.target
+    gone = objects(_refs_from_flags(args.rm_refs))
+    kept = [] if "" in (args.refs or ()) else [r for r in tip.refs if r not in gone]
+    return SimpleNamespace(tags=tags, target=target, refs=kept + objects(new_refs), body=body,
+                           status=None if kind and not kind.status else args.status or tip.status)
 
 
 _TEXT_CHARS = 500
@@ -1725,6 +1771,35 @@ def _body_fields(args, append=False) -> dict:
     return {"append_body" if append else "body": args.body}
 
 
+def _cut(x: str) -> str:
+    """`x` as a refusal quotes it: a long one shows its start. A body after
+    --append was echoed whole, 700 characters before the hint that fixes the
+    call (2026-11-24)."""
+    return x if len(x) <= 80 else f"{x[:60]}… ({len(x)} characters)"
+
+
+def _refuse_a_second(parser, action, dest, values) -> None:
+    """A flag that takes one value, given another: argparse kept the last and
+    dropped the first unsaid. `list --tag a --tag b` listed b alone, and a
+    second `add --checked` took a verdict's evidence (dogfood, 2026-12-23).
+    An action's `forms`, from the two values, says what to run instead."""
+    first = parser._given.setdefault(dest, values)
+    if first != values:
+        a, b = (" ".join(map(str, v)) if isinstance(v, list) else str(v) for v in (first, values))
+        forms = getattr(action, "forms", None)
+        raise argparse.ArgumentError(action, f"given twice, {_cut(a)!r} then {_cut(b)!r}, and it "
+                                             f"takes one value" + (f"; {forms(a, b)}" if forms else ""))
+
+
+class _Store(argparse._StoreAction):
+    """argparse's own, for every flag of every verb (_Parser registers it)."""
+
+    def __call__(self, parser, ns, values, option_string=None):
+        if option_string:               # a positional comes once
+            _refuse_a_second(parser, self, self.dest, values)
+        super().__call__(parser, ns, values, option_string)
+
+
 class _ModeFile(argparse.Action):
     """`--append-file PATH` is `--append --body-file PATH`, and `--prepend-file`
     likewise: the twins agents guess from --body-file. A hint naming the form
@@ -1732,6 +1807,7 @@ class _ModeFile(argparse.Action):
     session that guessed it)."""
 
     def __call__(self, parser, ns, values, option_string=None):
+        _refuse_a_second(parser, self, "body_file", values)
         ns.body_file, ns.body_flag = values, option_string     # a refusal names it as typed
         setattr(ns, self.const, True)
 
@@ -1904,6 +1980,8 @@ def _metavar_once(formatter):
 class _Parser(argparse.ArgumentParser):
     def __init__(self, *args, formatter_class=argparse.HelpFormatter, **kwargs):
         super().__init__(*args, formatter_class=_metavar_once(formatter_class), **kwargs)
+        for name in (None, "store"):
+            self.register("action", name, _Store)
 
     def format_help(self):
         return self._at_terminal(super().format_help)
@@ -2005,6 +2083,7 @@ class _Parser(argparse.ArgumentParser):
         reported them under a usage that lists no flag of that verb. A leaf
         parser owns everything after its name, so it reports them itself."""
         self._argv = list(args or [])            # error() reads where KIND sat
+        self._given = {}                         # each flag's value, for _refuse_a_second
         ns, extras = super().parse_known_args(args, namespace)
         if (self.prog == "symbion add" and len(extras) == 1 and not (ns.target or ns.type)
                 and re.fullmatch(r"[a-z][\w-]*:\S.*|project", extras[0])):
@@ -2045,10 +2124,6 @@ class _Parser(argparse.ArgumentParser):
             # `context --status open` asked list's question of the one-object
             # view (dogfood, 2026-10-15): when every stray flag is list's, the
             # same words under `list --target` are the command.
-            # A body after --append was echoed whole, 700 characters before the
-            # hint that fixes the call (2026-11-24): a long one shows its start.
-            def cut(x):
-                return x if len(x) <= 80 else f"{x[:60]}… ({len(x)} characters)"
             flags = {x for x in extras if x.startswith("-")}
             if flags and flags <= getattr(self, "_list_flags", set()):
                 # A bare target before the flags is the --target it meant: it stayed
@@ -2059,9 +2134,9 @@ class _Parser(argparse.ArgumentParser):
                     target, rest = extras[0], extras[1:]
                 hints.append("context lists every entry on one object; `list --target "
                              f"{shlex.quote(target or 'TYPE:NAME')} "
-                             f"{' '.join(shlex.quote(cut(x)) for x in rest)}` filters them")
+                             f"{' '.join(shlex.quote(_cut(x)) for x in rest)}` filters them")
             hints += self._add_gaps(ns)
-            shown = " ".join(map(cut, extras))
+            shown = " ".join(map(_cut, extras))
             self.error(f"unrecognized arguments: {shown}"
                        + "".join(f"; {h}" for h in hints))
         return ns, extras
@@ -2205,6 +2280,14 @@ def _alternates(rest: list, kinds, types) -> tuple[list, list]:
                 rest[i] = "--kind"
                 said.append(f"read `--type {rest[i + 1]}` as `--kind {rest[i + 1]}`: "
                             f"{rest[i + 1]} is a kind")
+        # An entry has one kind, so two can only mean either (dogfood, 2026-12-23).
+        at = [i for i, a in enumerate(rest[:-1]) if a == "--kind"]
+        if len(at) > 1:
+            each = [rest[i + 1] for i in at]
+            rest = [a for i, a in enumerate(rest) if i not in at and i - 1 not in at]
+            rest += ["--kind", ",".join(each)]
+            said.append(f"read `{' '.join(f'--kind {k}' for k in each)}` as "
+                        f"`--kind {','.join(each)}`, the form symbion documents")
     if "--grep" in rest:
         if "-i" in rest:
             rest = [a for a in rest if a != "-i"]
@@ -2539,7 +2622,8 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                                      "arc or --grep text")
     li.add_argument("--id", dest="note_id", nargs="+", default=None, metavar="ID",
                     help="entries by id, one or more; a superseded id shows its chain's "
-                         "head, and with --all that version. Exits 1 if one matches nothing")
+                         "head, and with --all that version. Exits 1 if one matches nothing"
+                    ).forms = lambda a, b: f"one --id takes several: `list --id {a} {b}`"
     li.add_argument("--type", dest="type", default=None, metavar="TYPE",
                     type=_catalog_choice(input_types, "type", store_dir, kinds,
                                          "`list --kind {}`"),
@@ -2555,7 +2639,13 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                     help="only open, or only resolved, entries of a status kind; all, as "
                          "with no --status, is every entry")
     li.parked_kinds = [k for k, s in kinds.items() if s.parked]     # for _Parser.error
-    li.add_argument("--tag", default=None, help="only entries carrying this tag")
+    # Agents meant both by a second --tag or --grep, and either. A tag is a line of
+    # its own in what --grep reads (store.query). The both form is anchored at \A: a
+    # bare lookahead scans the whole text again from each character.
+    def forms(both, either):
+        return f"for both: `list {shlex.join(both)}`; for either: `list {shlex.join(either)}`"
+    li.add_argument("--tag", default=None, help="only entries carrying this tag").forms = \
+        lambda a, b: forms(["--tag", a, "--grep", f"^#{b}$"], ["--grep", f"^#({a}|{b})$"])
     li.add_argument("--arc", "--arc-id", dest="arc_id", default=None, metavar="ID",
                     help="only entries in this arc, resolved included "
                          "(`arc todo` is the open list)")
@@ -2565,7 +2655,8 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                          "anchor a line; an id "
                          "or its tail, or several joined by |, also lists each entry; an "
                          "entry that matched only past a clipped line prints that line "
-                         "from just before the match, behind an ellipsis")
+                         "from just before the match, behind an ellipsis").forms = \
+        lambda a, b: forms(["--grep", rf"(?s)\A(?=.*({a}))(?=.*({b}))"], ["--grep", f"{a}|{b}"])
     li.add_argument("-F", "--fixed-strings", action="store_true",
                     help="take --grep as a literal string, not a regex")
     li.add_argument("--overdue", action="store_true",
@@ -2621,7 +2712,8 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
     sh.add_argument("id", nargs="+")
     sh.add_argument("--json", action="store_true")
     sh.add_argument("--all", action="store_true", help="a superseded id's own version")
-    sh.add_argument("--full", action="store_true", help="bodies whole, as show prints them anyway")
+    sh.add_argument("--full", action="store_true",
+                    help="every `cited by` line, past the first few; a body prints whole without it")
     sh.add_argument("--last", type=_amendment_count, metavar="N",
                     help="each body's first text and its newest N amendments; 0 for the first "
                          "text alone")
@@ -2735,14 +2827,32 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
                     help="end a session: -m is the handoff, printed by the next session's "
                          "summary (one line, then a paragraph)")
     cm.add_argument("--dry-run", dest="dry_run", action="store_true",
-                    help="list each pending entry (its id's tail, author, kind and lead) "
-                         "and each other changed file; commit nothing")
+                    help="commit nothing; list each pending entry (its id's tail, author, kind "
+                         "and lead) and each other changed file, what the commit would leave "
+                         "marked `left`. An entry is `new`, or `changed` with how it differs from "
+                         "the last commit: [resolved; tags +x -y; body added to], or `body "
+                         "edited` where the old text no longer stands whole")
+    cm.add_argument("--tag", dest="only_tags", action="append", default=[], metavar="TAG",
+                    help="take only the entries that carry TAG, of those the commit would take, "
+                         "and of the changed files only arcs.jsonl and the new docs those "
+                         "entries name: one batch, while subagents still write the next. "
+                         "Repeatable, and adds to --id")
+    cm.add_argument("--id", dest="note_id", action="extend", nargs="+", default=None, metavar="ID",
+                    help="take only these entries, by id or tail, as --tag does")
+    cm.add_argument("--not-tag", dest="not_tags", action="append", default=[], metavar="TAG",
+                    help="leave the entries that carry TAG, and take the rest with the files "
+                         "--tag would: all but a batch still being written. An entry that "
+                         "lacks its batch's TAG goes in, so read --dry-run first. Repeatable")
+    cm.add_argument("--files-only", dest="files_only", action="store_true",
+                    help="take no entry, only the files --take names (and arcs.jsonl, which "
+                         "every commit takes): files that are ready while subagents still "
+                         "write entries")
     cm.add_argument("--take", action="append", default=[], metavar="PATH",
                     help="also take the whole current change to PATH, a file or directory in "
-                         "the store: from another project's tree a commit leaves every changed "
-                         "file but arcs.jsonl and the new docs its entries name. PATH is read "
-                         "from here when absolute or ./, ../ or ~, else from the store's root. "
-                         "Repeatable")
+                         "the store: with --id, --tag, --not-tag or --files-only, or from "
+                         "another project's tree, a commit leaves every changed file but "
+                         "arcs.jsonl and the new docs its entries name. PATH is read from here "
+                         "when absolute or ./, ../ or ~, else from the store's root. Repeatable")
     who = cm.add_mutually_exclusive_group()
     who.add_argument("--all", dest="everyone", action="store_true",
                      help="take every pending entry and file: by default a commit takes the entries "
@@ -2828,6 +2938,10 @@ def _build_parser(target_types, arc_scopes, seed_scopes, store_dir, kinds, input
     smgrp.add_argument("--hook", action="store_true",
                        help="the SessionStart hook's JSON: the text for the agent, "
                             "and one line for the person's terminal")
+    smgrp.add_argument("--waiting", action="store_true",
+                       help="only the entries that wait on you: someone else wrote the newest "
+                            "word. For a loop, to see whether the user has answered; it says "
+                            "so when there are none")
 
     sc = sub.add_parser("schema", help="this store's vocabulary: every kind with its bits "
                                        "and entry count, then the target types")
@@ -3000,6 +3114,22 @@ def _hidden(every, base, args, filt) -> list[str]:
              - len(store.query(store.heads(every), status=args.status, **filt)))
         out.append(f"--all: {n} superseded included")
     return out
+
+
+def _docs_too(store_dir, args, ops) -> list[str]:
+    """The files under docs/ that hold --grep's pattern, as a part of the
+    header: a `0 of N match` read as "the store does not hold it" while
+    files there did (2026-12-24)."""
+    if args.grep is None or args.note_id:
+        return []
+    names = gitref.docs_holding(store_dir, args.grep, args.fixed_strings or not ops)
+    if names is None:
+        return ["docs/ not searched: this git cannot run the pattern (git grep -P)"]
+    if not names:
+        return []
+    more = f", +{len(names) - 3} more" if len(names) > 3 else ""
+    return [f"{summ._count(len(names), 'file')} in docs/ match{'es' if len(names) == 1 else ''} "
+            f"too: {', '.join(names[:3])}{more}"]
 
 
 def _name_named_project_rows(ctx, row) -> None:
@@ -3508,18 +3638,19 @@ def _name_dirty(ctx, written) -> None:
     has = (f"{summ._count(count, 'uncommitted path')} "
            f"({', '.join(paths[:3])}{', …' if count > 3 else ''})"
            if count else "uncommitted changes")    # a [provenance] command may name none
+    # A check read off `git log` alone read `unverifiable` for a tree it never used (2026-12-22).
+    outside = "A run outside the repo, or one that read only git history, takes --external"
     if prov.get("dirty_tree"):
         print(f"note: {tree} has {has}, so {what} `unverifiable (dirty tree)` until one "
               f"commit holds this exact tree, each of those paths as it is now and no other "
-              f"path changed or added, and then `committed as SHA`. A run outside the repo "
-              f"takes --external", file=sys.stderr)
+              f"path changed or added, and then `committed as SHA`. {outside}", file=sys.stderr)
         return
     me = " ".join(filter(None, ["symbion", _named_store(ctx)]))
     print(f"note: {tree} has {has}, so {what} "
           f"`unverifiable (dirty tree)` for good. To stamp a commit: `{me} undo "
           f"{miss[-1].id[-10:]}` takes this write back until another write or a store "
           f"commit; then commit, re-run and write again. Once undo refuses, a clean re-run "
-          f"is a new entry. A run outside the repo takes --external", file=sys.stderr)
+          f"is a new entry. {outside}", file=sys.stderr)
 
 
 def _name_past_due(written) -> None:
@@ -3841,34 +3972,107 @@ def _sessionless_take(ctx, rows, left) -> str | None:
 
 
 _ELSEWHERE = "as the store is another project's"   # why a commit left its files (api.elsewhere)
+_WRITERS = "other writers'"                # whose the rows no agent session wrote are
+_SCOPED = "as --id, --tag and --not-tag take only the new docs their entries name"
+_FILES_ONLY = "as --files-only takes only what --take names"
 _NO_COPY = "as no entry keeps a copy"     # why a commit left a line HEAD holds (store.lost_rows)
 _REMOVED = "{} removed from notes.jsonl"  # gitref.committed says it alike
 _TAKE_HINT = "--take PATH takes one you changed"   # for the files a commit left (_ELSEWHERE)
 
 
-def _left_tag(away) -> str:
+def _left_tag(away, hint=_TAKE_HINT) -> str:
     """What the line that ends a commit's output adds when the commit left
     files (_commit_files): their names, so a pipe that keeps one line still
     shows them, and how to take one."""
     if not away:
         return ""
     more = f", +{len(away) - 3} more" if len(away) > 3 else ""
-    return f" (left uncommitted above: {', '.join(away[:3])}{more}; {_TAKE_HINT})"
+    return f" (left uncommitted above: {', '.join(away[:3])}{more}; {hint})"
 
 
-def _commit_files(ctx, everyone: bool, author=None, take=()) -> tuple[list[str], list[str]]:
+def _commit_files(ctx, everyone: bool, author=None, take=(),
+                  only=None) -> tuple[list[str], list[str]]:
     """The store's changed files but notes.jsonl (gitref.store_changes), split
     as `commit` takes and leaves them: from another project's tree
-    (api.elsewhere) it takes only arcs.jsonl, the new docs its entries name,
-    and each path `--take` names (`take`, from _take_paths). symbion cannot
-    tell who made an edit, so an edit no one names stays."""
+    (api.elsewhere), or for the entries in `only` (_scope), it takes only
+    arcs.jsonl, the new docs its entries name, and each path `--take` names
+    (`take`, from _take_paths). symbion cannot tell who made an edit, so an
+    edit no one names stays."""
     changed, new = gitref.store_changes(ctx.store_dir)
     files = [f for f in changed if f != store.NOTES_FILE]
-    if everyone or not api.elsewhere(ctx):
+    if everyone or (only is None and not api.elsewhere(ctx)):
         return files, []
-    named = api.docs_named(ctx, api.own_rows(ctx, author))
+    named = api.docs_named(ctx, api.own_rows(ctx, author, only))
     took = {store.ARCS_FILE} | (new & set(named)) | set(take)
     return [f for f in files if f in took], [f for f in files if f not in took]
+
+
+def _scope(ctx, args) -> frozenset | None:
+    """The ids of the entries `commit --id` and `--tag` name, or with neither
+    every one it would take, less those `--not-tag` names; no id with
+    `--files-only`, and None with none of the four flags. An entry is read by
+    its newest pending version: an older one can
+    carry a tag the entry dropped. Each id and tag must name an entry this
+    commit would take, or a ValueError says which does not, before anything
+    is staged: a mistyped tag beside a good one left its batch out in silence.
+    A `--not-tag` that names none is a batch with nothing written yet, or a
+    typo that lets one in, so it is said and refuses nothing."""
+    if args.files_only:
+        if (args.note_id or args.only_tags or args.not_tags or args.everyone or args.author
+                or args.wrap):
+            raise ValueError("--files-only takes no entry, so it goes without --id, --tag, "
+                             "--not-tag, --all, --author and --wrap")
+        if not args.take:
+            raise ValueError("--files-only takes the files --take names: add --take PATH for each")
+        return frozenset()
+    if not (args.note_id or args.only_tags or args.not_tags):
+        return None
+    if args.everyone:
+        raise ValueError("--id, --tag and --not-tag pick some entries, and --all takes every "
+                         "one: give one or the other")
+    if args.wrap:
+        raise ValueError("--wrap ends the session, so it takes every entry the session wrote: "
+                         "commit with --id, --tag or --not-tag first, then --wrap without them")
+    pending, mine = store.entries(store.pending_rows(ctx.store_dir)), api.own_rows(ctx, args.author)
+    own = {r["id"]: r for r in pending if r.get("id") and mine(r)}
+    tip, out = store.chain_tips(store.load(ctx.store_dir)), set()
+    for i in args.note_id or ():
+        i = tip(i).id
+        if i not in own:
+            raise ValueError(f"--id {i[-10:]}: " + (
+                # A session whose id changes midway (Claude Code's /agents) meets its
+                # own entries here (2026-12-22).
+                f"{_others()}' entry, not one this commit would take; `"
+                + " ".join(filter(None, ["symbion", _named_store(ctx), "commit --all"]))
+                + "` takes it, with every other pending entry and file"
+                if any(r.get("id") == i for r in pending)
+                else "nothing pending: its newest version is committed"))
+        out.add(i)
+    for t in args.only_tags:
+        hits = {i for i, r in own.items() if t in (r.get("tags") or ())}
+        if not hits:
+            raise ValueError(f"--tag {t}: no pending entry of yours carries it")
+        out |= hits
+    if not (args.note_id or args.only_tags):
+        out = set(own)
+    for t in args.not_tags:
+        hits = {i for i, r in own.items() if t in (r.get("tags") or ())}
+        if not hits:
+            print(f"note: --not-tag {t}: no pending entry of yours carries it, so it leaves "
+                  f"nothing out", file=sys.stderr)
+        out -= hits
+    return frozenset(out)
+
+
+def _whose(ctx, left) -> list[tuple[str, list]]:
+    """`left`, pending rows a commit leaves, as (whose, rows) parts: the
+    caller's own, which only _scope leaves, then everyone else's. In
+    one part, the caller's would be named another session's, with `--all` to
+    take them."""
+    keep = store.with_bases(left, api.own_rows(ctx))
+    parts = [("yours", [r for r in left if keep(r)]),
+             (f"{_others()}'", [r for r in left if not keep(r)])]
+    return [(w, rows) for w, rows in parts if rows]
 
 
 def _take_paths(ctx, given, changed) -> list[str]:
@@ -3895,6 +4099,10 @@ def _take_paths(ctx, given, changed) -> list[str]:
         under = [rel] if rel in changed else [
             c for c in changed if c != store.NOTES_FILE and (rel == "." or c.startswith(rel + "/"))]
         if not under:
+            # A pattern matches a path that is not there too, and that one has no change.
+            if p.exists() and (rule := gitref.ignore_rule(ctx.store_dir, rel)):
+                raise ValueError(f"--take {rel}: git ignores it, by line {rule[1]} of {rule[0]}: "
+                                 f"{rule[2]}")
             raise ValueError(f"--take {rel}: no change to take in {where}")
         out.update(under)
     return sorted(out)
@@ -4478,7 +4686,7 @@ def _dispatch(args, ctx) -> int:
 
     # Once, before any verb reads it: a cited tail (`a1b`, `…123456-a1b`) stands for
     # the one id that ends in it.
-    if args.cmd == "list" and args.note_id:
+    if args.cmd in ("list", "commit") and args.note_id:
         args.note_id = [_expand_id(store_dir, raw) for raw in args.note_id]
         if None in args.note_id:
             return 1
@@ -4547,7 +4755,9 @@ def _dispatch(args, ctx) -> int:
                 more = len(errors) - _ERROR_CAP
                 print(f"add: {f'+{more} more failing lines; ' if more > 0 else ''}"
                       f"nothing was written", file=sys.stderr)
-            return 1
+        # The checks below run on the lines that passed, and refuse with them: a
+        # batch met one class of refusal a run, three runs to write (2026-12-21).
+        refused = bool(errors)
         # A pre-registration's text is fixed once written, and a commit chained
         # after one locked in a time typed ahead of the clock (dogfood,
         # 2026-11-17). In an agent session the first try refuses; the same
@@ -4568,12 +4778,14 @@ def _dispatch(args, ctx) -> int:
                 f"pre-registration's text cannot change after the write. A time meant as now is "
                 f"wrong (`date -u`); a planned one: run the same command again. The check reads "
                 f"times 2 to 15 minutes ahead only"), file=sys.stderr)
-            return 1
+            refused = True
         if _refuse_long_gotchas(ctx, "add", [SimpleNamespace(
                 tags=f.get("tags") or (), status=f.get("status"),
                 target=store.Target(f["target"]["type"], f["target"].get("name")),
                 refs=[store.Target(r["type"], r.get("name")) for r in f.get("refs") or ()],
                 body=f.get("body")) for f in fields]):
+            refused = True
+        if refused:
             return 1
         try:
             written = api.add_fields(ctx, fields)
@@ -4870,12 +5082,14 @@ def _dispatch(args, ctx) -> int:
                     hidden.append(f"{summ._count(len(older), 'entry')} "
                                   f"{'matches' if len(older) == 1 else 'match'} "
                                   f"only in an older version (--all)")
+            hidden += _docs_too(store_dir, args, ops)
             if hidden:
                 print(f"note: not in this array: {'; '.join(hidden)}", file=sys.stderr)
         else:
             paint = _painter(ctx.kinds)
             if not args.note_id:
-                header = _list_header(total, len(notes), _hidden(scope, base, args, filt),
+                header = _list_header(total, len(notes), _hidden(scope, base, args, filt)
+                                      + _docs_too(store_dir, args, ops),
                                       scanned=len(base), filters=given)
                 print(paint(header, "meta"))
                 # `list | grep` deleted the header of a 25-of-38 page, and a miss
@@ -4897,6 +5111,13 @@ def _dispatch(args, ctx) -> int:
             # shows them: `added` walks the chain, k versions cost k² clips.
             bare = args.full or bool(args.note_id)
             for n in notes:
+                seams = summ.seams(by_id, n) if bare else ()
+                links = summ.links(every, n, full=args.full) if args.note_id else []
+                # Last of all: a reader after the newest word pipes `show` through
+                # `tail`.
+                if args.note_id and args.last is None and len(seams) >= summ.LAST_HINT:
+                    links.append(f"{len(seams)} amendments above (--last N: the first text and "
+                                 f"the newest N alone)")
                 state = api.verdict_state(cfg, n, git_head) if n.spec.verdict else None
                 subject = subjects.get(n.target.name) if n.target.type == "commit" else None
                 succ = gitref.follow(cfg, n.provenance, state[0], git_head) if state else None
@@ -4905,8 +5126,7 @@ def _dispatch(args, ctx) -> int:
                             gui=gui, since=since[n.id], by_id=by_id,
                             added=None if bare or n.id in heads_of
                             else summ.added(by_id, n, reader, summ.LIST_BODY_CHARS),
-                            seams=summ.seams(by_id, n) if args.full or args.note_id else (),
-                            links=summ.links(every, n) if args.note_id else (),
+                            seams=seams, links=links,
                             written=summ.written(by_id, n) if args.full or args.note_id else None,
                             side=_other_side(by_id, n, side), arc=arcs.get(n.arc_id),
                             phase=_phase_of(arcs, heads_of.get(n.id, n)), last=args.last,
@@ -4966,6 +5186,7 @@ def _dispatch(args, ctx) -> int:
         if args.body:
             _name_long_text([(note.id, len(args.body.strip()))])
             _name_unpicked(store_dir, note)
+        _name_silenced(ctx, tip, note)
         return 0
 
     if args.cmd == "supersede":
@@ -5005,11 +5226,24 @@ def _dispatch(args, ctx) -> int:
                   "would be dropped; nothing was written. Use --tag alone, or the other two",
                   file=sys.stderr)
             return 1
-        # Only a write that tags a gotcha or moves its lead: an append below
-        # a long one keeps the note after the write.
-        # ponytail: the tip's target and refs, not a new --target or --ref.
-        if tip is not None and (after := _gotcha_after(tip, args)) \
-                and ("gotcha" not in tip.tags or _lead(after.body).rstrip() != _lead(tip.body).rstrip()) \
+        # --ref adds, as add's does: read as replacing, it dropped refs,
+        # and refused for that, it was the refusal agents hit most
+        # (2026-11-09). A '' among them says a replace is meant.
+        replace_refs = args.refs is not None and "" in args.refs
+        try:
+            new_refs = api.check_refs(ctx.input_types,
+                                      _refs_from_flags([r for r in args.refs or () if r]),
+                                      ctx.kinds)
+            api.check_refs(ctx.input_types, _refs_from_flags(args.rm_refs), ctx.kinds)
+        except ValueError as e:
+            print(_with_kept_body(f"supersede: {e}"), file=sys.stderr)
+            return 1
+        # Only a write that puts a gotcha before the hook or moves its lead: an
+        # append below a long one keeps the note after the write. A --ref that
+        # gave a gotcha its first path was let through (2026-12-22).
+        if tip is not None and (after := _gotcha_after(ctx, tip, args, new_refs)) \
+                and (not _hook_targets(tip, _path_types(ctx.cfg))
+                     or _lead(after.body).rstrip() != _lead(tip.body).rstrip()) \
                 and _refuse_long_gotchas(ctx, "supersede", [after]):
             return 1
         if args.tags is not None:                      # --tag: replace
@@ -5031,6 +5265,7 @@ def _dispatch(args, ctx) -> int:
             _say_dropped(tip, note)
             _name_near_tags(store_dir, [note])
             _echo_gotcha_notes([note], ctx)
+            _name_silenced(ctx, tip, note)
             return 0
         elif args.add_tags or args.rm_tags:
             # combined with another field: merge inline against the tip, then
@@ -5039,18 +5274,6 @@ def _dispatch(args, ctx) -> int:
             # and the store.supersede below raises it for "no note found".
             base = set(tip.tags) if tip else set()
             fields["tags"] = sorted((base | set(args.add_tags)) - set(args.rm_tags))
-        # --ref adds, as add's does: read as replacing, it dropped refs,
-        # and refused for that, it was the refusal agents hit most
-        # (2026-11-09). A '' among them says a replace is meant.
-        replace_refs = args.refs is not None and "" in args.refs
-        try:
-            new_refs = api.check_refs(ctx.input_types,
-                                      _refs_from_flags([r for r in args.refs or () if r]),
-                                      ctx.kinds)
-            api.check_refs(ctx.input_types, _refs_from_flags(args.rm_refs), ctx.kinds)
-        except ValueError as e:
-            print(_with_kept_body(f"supersede: {e}"), file=sys.stderr)
-            return 1
         if replace_refs:                               # `--ref ''` alone: none
             fields["refs"] = new_refs
         # Read before the write, as tip was: the head keeps the id.
@@ -5092,6 +5315,7 @@ def _dispatch(args, ctx) -> int:
                 and not (args.append and tip is not None and tip.body):
             _echo_clipped_heads(store_dir, [note])
         _echo_gotcha_notes([note], ctx)
+        _name_silenced(ctx, tip, note)
         # An amendment to a registration states the rule it binds, as the
         # registration does at add, and long ones kept their length (2026-11-14).
         if (args.body or args.replace) and not (note.spec.status and note.spec.verdict):
@@ -5104,44 +5328,63 @@ def _dispatch(args, ctx) -> int:
         # Every PATH before anything: a commit stages as it goes, and `_stage_kept`
         # rewrites notes.jsonl's order.
         try:
+            only = _scope(ctx, args)
             takes = _take_paths(ctx, args.take, gitref.store_changes(store_dir)[0])
+        except KeyError as e:
+            _no_note(e.args[0], store_dir)
+            return 1
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
+        why_left = _FILES_ONLY if args.files_only else _ELSEWHERE if only is None else _SCOPED
 
     if args.cmd == "commit" and args.dry_run:
         # A careful commit read `git diff` by hand first: `commit` takes every
         # writer's pending rows (dogfood, 2026-10-06).
         rows, lost = store.pending_rows(store_dir), store.lost_rows(store_dir)
         keep = (lambda r: True) if args.everyone else \
-            store.with_bases(rows, api.own_rows(ctx, args.author))
+            store.with_bases(rows, api.own_rows(ctx, args.author, only))
         mine, left = [r for r in rows if keep(r)], [r for r in rows if not keep(r)]
-        files, away = _commit_files(ctx, args.everyone, args.author, takes)
-        def listed(rows, mark=""):
+        files, away = _commit_files(ctx, args.everyone, args.author, takes, only)
+        was = store.committed_versions(store_dir)
+        # The state first and every line whole: an agent greps these, and lines
+        # of one shape were counted as taken when the commit left them, and as
+        # new when they were edits (dogfood, 2026-12-22).
+        def listed(rows, left="", state=None):
             for r in rows:
-                print(f"  {mark}{(r.get('id') or '?')[-10:]}  {r.get('author') or '?'}  "
-                      f"{r.get('kind') or '?'}  {summ.clip(r.get('body') or '', 60)}".rstrip())
+                old = was.get(r.get("id"))
+                how = summ.pending_change(old, r) if old and not state else ""
+                print(f"  {left}{state or ('changed' if old else 'new')}  "
+                      f"{(r.get('id') or '?')[-10:]}  {r.get('author') or '?'}  "
+                      f"{r.get('kind') or '?'}  {f'[{how}]  ' if how else ''}"
+                      f"{summ.clip(r.get('body') or '', 60)}".rstrip())
+
+        def counted(rows):
+            heads = store.entries(rows)
+            old = sum(r.get("id") in was for r in heads)
+            by = ", ".join(f"{n} {s}" for n, s in ((len(heads) - old, "new"), (old, "changed")) if n)
+            return f"entries {store.by_author(store.rows_by_author(rows))} ({by})"
         arcs = store.by_author(store.arcs_by_writer(store_dir))
-        said = ([f"entries {store.by_author(store.rows_by_author(mine))}"] if mine else []) + \
+        said = ([counted(mine)] if mine else []) + \
             ([_REMOVED.format(summ._count(len(lost), "line"))] if lost and args.everyone else []) + \
             ([f"arc changes {arcs}"] if arcs else []) + \
             ([f"{summ._count(len(files), 'file')}"] if files else [])
         print("would commit: " + "; ".join(said) if said else "nothing to commit")
         listed(store.entries(mine))
         if args.everyone:
-            listed(lost, "removed  ")
+            listed(lost, state="removed")
         for f in files:
             print(f"  {f}")
-        if left:
-            print(f"would leave, {_others()}': entries {store.by_author(store.rows_by_author(left))}")
-            listed(store.entries(left))
+        for whose, part in _whose(ctx, left):
+            print(f"would leave, {whose}: {counted(part)}")
+            listed(store.entries(part), "left  ")
         if lost and not args.everyone:
             print(f"would leave, {_NO_COPY}: {_REMOVED.format(summ._count(len(lost), 'line'))}")
-            listed(lost, "removed  ")
+            listed(lost, "left  ", "removed")
         if away:
-            print(f"would leave, {_ELSEWHERE}: {summ._count(len(away), 'file')} ({_TAKE_HINT})")
+            print(f"would leave, {why_left}: {summ._count(len(away), 'file')} ({_TAKE_HINT})")
             for f in away:
-                print(f"  {f}")
+                print(f"  left  {f}")
         _say_ignored_archive(store_dir, would=True)
         return 0
 
@@ -5161,19 +5404,20 @@ def _dispatch(args, ctx) -> int:
         # Before the commit: it clears the record of what this session wrote.
         news = _news(ctx, (), commit=True)
         ok = api.commit(ctx, args.message or "update entries", everyone=args.everyone,
-                        wrap=args.wrap, as_author=args.author, take=takes)
+                        wrap=args.wrap, as_author=args.author, take=takes, only=only)
         print(gitref.committed(store_dir) if ok else "nothing to commit")
         # A row left here may be a live session's, or one a session left
         # when it ended: the newest's age tells them apart.
         left = store.pending_rows(store_dir)
         cmd = " ".join(filter(None, ["symbion", _named_store(ctx), "commit"]))
-        if left:
-            flag = _sessionless_take(ctx, left, left)
-            take = (f"{cmd} {flag} takes them now, as no agent session wrote them" if flag
+        for whose, part in _whose(ctx, left):
+            flag = None if whose == "yours" else _sessionless_take(ctx, left, part)
+            take = (f"{cmd} takes them" if whose == "yours" else
+                    f"{cmd} {flag} takes them now, as no agent session wrote them" if flag
                     else f"{cmd} --all takes them")
-            print(f"left pending, {'other writers' if flag else _others()}': entries "
-                  f"{store.by_author(store.rows_by_author(left))}"
-                  f"{_newest(left)}: {take}")
+            print(f"left pending, {_WRITERS if flag else whose}: entries "
+                  f"{store.by_author(store.rows_by_author(part))}"
+                  f"{_newest(part)}: {take}")
         if lost := store.lost_rows(store_dir):
             ids = ", ".join((r.get("id") or "?")[-10:] for r in lost[:3])
             more = f", +{len(lost) - 3} more" if len(lost) > 3 else ""
@@ -5184,12 +5428,16 @@ def _dispatch(args, ctx) -> int:
             _print_news(*news, file=sys.stdout)
         # Last but the push lines, and they repeat it: an agent's pipe often keeps
         # the last line alone, and a left edit went unseen (2026-11-24).
-        away = _commit_files(ctx, True)[0] if not args.everyone and api.elsewhere(ctx) else []
+        away = (_commit_files(ctx, True)[0] if not args.everyone
+                and (only is not None or api.elsewhere(ctx)) else [])
+        # A bare `--take` in the store's own tree takes the entries a scoped commit just left.
+        hint = _TAKE_HINT if only is None else f"--files-only {_TAKE_HINT}"
         if away:
             more = f", +{len(away) - 3} more" if len(away) > 3 else ""
-            print(f"left uncommitted, {_ELSEWHERE}: {summ._count(len(away), 'file')}: "
-                  f"{', '.join(away[:3])}{more}; {cmd} {_TAKE_HINT}, --all takes them all")
-        tag = _left_tag(away)
+            print(f"left uncommitted, {why_left}: {summ._count(len(away), 'file')}: "
+                  f"{', '.join(away[:3])}{more}; {cmd} {hint}"
+                  + (", --all takes them all" if only is None else ""))
+        tag = _left_tag(away, hint)
         for said in ("commit", "wrap") if ok and args.wrap else ("commit",):
             if (mark := _session_mark(said)) is None:
                 continue
@@ -5336,6 +5584,20 @@ def _dispatch(args, ctx) -> int:
         if not store.exists(store_dir):   # text mode never gets here: see _READS
             print(json.dumps(summ.empty_summary()))
             return 0
+        if args.waiting:
+            reader = api.author_default(store_dir)
+            person = reader == api.user_author(store_dir)
+            data = summ.summary(store_dir, cfg, full=True, reader=reader,
+                                side=store.read_side(store_dir),
+                                rule=summ.asks if person else summ.waits,
+                                floor=_session_read(ctx, "start"))
+            data["named_store"] = _named_store(ctx)
+            # One this session closed in the user's words is no news to it.
+            if sk := store.session_key():
+                wrote = store.sessions(store_dir, committed=True)
+                data["closed"] = [r for r in data["closed"] if wrote.get(r["id"]) != sk]
+            print(summ.render_waiting(data, _painter(ctx.kinds), person))
+            return 0
         at_terminal = sys.stdout.isatty() and not (args.json or args.hook)
         read_at = store._now_iso() if args.hook else None
         deadline = time.monotonic() + HOOK_DEADLINE
@@ -5401,7 +5663,8 @@ def _dispatch(args, ctx) -> int:
             print(_hook_json("\n".join([text, *told_too]), summ.one_line(data, told)))
         else:
             print(json.dumps(data) if args.json else summ.render_summary(
-                data, _painter(ctx.kinds, data.get("gui")), person=at_terminal))
+                data, _painter(ctx.kinds, data.get("gui")), person=at_terminal,
+                say_none=True))
         return 0
 
     if args.cmd == "schema":
@@ -5864,7 +6127,7 @@ def _complete() -> None:
                                        if not seed or s.status and not s.parked and not s.verdict})
             elif a.dest == "dir":
                 a.completer = argcomplete.DirectoriesCompleter()
-            elif a.dest in ("body_file", "from_json"):
+            elif a.dest == "from_json" or a.dest.endswith("_file"):
                 a.completer = argcomplete.FilesCompleter()
             elif getattr(a.type, "choices", None):
                 a.completer = choices(a.type.choices)
@@ -6041,9 +6304,12 @@ def _main(argv) -> int:
             # every read, then every write, it was noise, so a real mismatch
             # was skipped with it (2026-10-01, 2026-10-12). Last, so a refusal
             # it explains prints above it.
+            # Once a session for each store: a session had it on most of its writes,
+            # and filtered it out of its logs (2026-12-21).
             if ctx.followed_owner and ctx.consulted:
-                print(f"symbion: {ctx.store_dir} belongs to {ctx.cfg.work_root}; catalogs "
-                      f"and check state resolve there, not in {os.getcwd()}", file=sys.stderr)
+                if _first_in_session("note", f"belongs to: {ctx.store_dir}"):
+                    print(f"symbion: {ctx.store_dir} belongs to {ctx.cfg.work_root}; catalogs "
+                          f"and check state resolve there, not in {os.getcwd()}", file=sys.stderr)
             elif ("stamp" in ctx.consulted and args.wrote
                   and ctx.tree_default not in (None, ctx.store_dir)
                   and not getattr(ctx.cfg, "repos", None)):

@@ -93,7 +93,7 @@ A store over several repos has a type per repo instead of `file`: see
 `add` prints an entry's id, and the entry keeps it through every edit: show, cite,
 supersede and resolve it by that id, or a unique tail: cite the 10-character tail
 (`412907-3be`), or in a script the whole id. An id cited in a body is a link:
-`show` lists each cited entry with its state, and each entry that cites this one.
+`show` lists each cited entry with its state, and the entries that cite it.
 
 `supersede <id> --body TEXT` rewrites an entry; with `--append` or `--prepend`,
 TEXT goes below or above; `--replace OLD NEW` swaps one span. Tags, refs, the
@@ -124,11 +124,12 @@ model you hand work to, writes under its own name (`--author sonnet-review`).
 ## Saving
 
 A write is pending until `symbion commit`, and on this disk only until
-`symbion push`. `commit` takes the entries this session wrote, under any author
-(`--author NAME` also takes NAME's written outside any session),
-and the store's changed files (from another project's tree, only `arcs.jsonl` and
-the new docs they name: add `--take PATH` for a file you edited); `--all` takes every entry and file, `--dry-run` lists what it would take. Each write and each commit says what is
-still pending or unpushed.
+`symbion push`. `commit` takes the entries this session wrote, under any author,
+and the store's changed files. `--tag TAG` or `--id ID` takes only those, while
+subagents write others. Then, or from another project's tree, it takes no file
+but `arcs.jsonl` and the new docs they name: `--take PATH` adds an edited one.
+`--files-only --take PATH` takes no entry, `--all` all. `--dry-run` says what is
+new or changed and how.
 
 ## Reading
 
@@ -138,10 +139,9 @@ one page and counts what it hides. `--overdue` and `--due-by
 DATE` compare due dates. With `--json`, `list -h` names the keys; a guessed key
 reads `null`.
 
-An entry is what was true when it was written. An entry on a file says how many
-commits have changed the file since (`commits_since`), and a check says how
-far HEAD has moved. Before you give the user an entry's count or state as
-current, re-run what it names.
+An entry is what was true when it was written. One on a file says how many
+commits have changed it since (`commits_since`). Before you give the user an
+entry's count or state as current, re-run what it names.
 
 ## Writing
 
@@ -160,8 +160,7 @@ addition, is a few sentences, about 500 characters: the claim, what showed it,
 what to do. It names a function, not a line. Detail goes in a file you write
 under the store's `docs/`; the entry names it by its path there
 (`--ref doc:NAME.md`), and `symbion commit` takes the file. When the fact changes,
-`supersede --body` rewrites the entry; `--append --body` adds to it. `list
---grep` finds an entry before you write its twin.
+supersede the entry. `list --grep` finds an entry before you write its twin.
 
 A trap, such as a test that passes alone and fails in its file's run or a step
 that must come before an edit, goes on its file tagged `gotcha`: in Claude Code,
@@ -169,25 +168,26 @@ Codex, Pi and Hermes, the first non-symbion call in each session or subagent tha
 the file, alone or with one other, prints its first 200 characters: put the trap and
 its fix in a first paragraph that fits. One trap is one entry; a how-to is a plain note.
 
-A `check` reaches no open view, so a running job also needs a `task` due at
-its end, to the hour (`--due 2026-11-10T16:30`), resolved with the result. A
-result the user reports from this tree is your `check`, and its `--checked`
-names who ran what; one from another tree or day is a `note` on its commit. A
+A running job is a `task` due at its end, to the hour
+(`--due 2026-11-10T16:30`), resolved with the result: a `check` says what a
+run found. A result the user reports from this tree is your `check`, and its
+`--checked` names who ran what; one from another tree or day is a `note` on its commit. A
 pre-registration whose window closes unrun takes a new `--due`, not a resolve.
 
 An open `question` holds the work only if the user's instructions say so. One
 whose answers fit in three gives them as `--option`, the default first, and its
-body is the question in plain words; one with more, or none that fit, gives no
-options, and the user answers in text. When someone answers your question below
-it, act on the answer and resolve the question, a chosen option's words on a
-line of their own in `--body`. `--ref` puts an object in reach
-of `context --target`, where prose does not. `priority` marks what the next
-session must act on.
+body is the question in plain words; any other gives none, and the user answers
+in text. When someone answers your question below it, act on the answer and
+resolve the question, a chosen option's words on a line of their own in
+`--body`; an answer that means later resolves it too, with a `task` for the
+wait. In a loop, `summary --waiting` lists what waits on you. `--ref` puts an
+object in reach of `context --target`, where prose does not. `priority` marks
+what the next session must act on.
 
 `--body` is markdown. In any flag, double quotes run each backtick span and
 expand each `$`, and an apostrophe ends single quotes. Text with any of them goes
-in `--body-file -` (`--result-file -`, `--checked-file -`) with a quoted
-heredoc (`<<'EOF'`) after the last flag.
+in `--body-file -` (`--result-file -`, `--checked-file -`; one `-` a call) with a
+quoted heredoc (`<<'EOF'`) after the last flag.
 
 ## Arcs
 
